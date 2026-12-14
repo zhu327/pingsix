@@ -589,6 +589,11 @@ impl ProxyPlugin for PluginCache {
     fn priority(&self) -> i32 {
         PRIORITY
     }
+
+    fn needs_credential_digest(&self) -> bool {
+        self.cache_settings.cache_authenticated_requests && self.cache_settings.consumer_isolation
+    }
+
     async fn request_filter(
         &self,
         session: &mut Session,

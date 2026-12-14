@@ -51,7 +51,11 @@ struct PluginConfig {
     #[encrypt]
     #[validate(length(min = 1))]
     key: String,
+    // APISIX permits `expires: 0` (no expiry); pingsix rejects it so a
+    // misconfigured plugin cannot issue permanently valid tokens (and the
+    // issued cookie's Max-Age never collapses to 0, which would delete it).
     #[serde(default = "PluginConfig::default_expires")]
+    #[validate(range(min = 1))]
     expires: u64,
     #[serde(default = "PluginConfig::default_name")]
     name: String,
@@ -193,16 +197,14 @@ impl PluginCsrf {
             }
         };
 
-        // Check expiration using safe arithmetic (avoid underflow)
-        // Token is valid if: token_expires + ttl >= now
-        // Or equivalently: now <= token_expires + ttl
-        if self.config.expires > 0 {
-            // Use saturating_add to prevent overflow
-            let expiry_time = token_table.expires.saturating_add(self.config.expires);
-            if now > expiry_time {
-                log::debug!("CSRF token expired (now: {now}, expiry: {expiry_time})");
-                return false;
-            }
+        // Check expiration using safe arithmetic (avoid underflow).
+        // `expires` is validated >= 1 at config time; checking unconditionally
+        // (instead of skipping when 0) keeps directly constructed zero-TTL
+        // configs fail-closed rather than permanently valid.
+        let expiry_time = token_table.expires.saturating_add(self.config.expires);
+        if now > expiry_time {
+            log::debug!("CSRF token expired (now: {now}, expiry: {expiry_time})");
+            return false;
         }
 
         // Validate signature using constant-time comparison
@@ -361,6 +363,49 @@ mod tests {
         };
         let json = serde_json::to_string(&token).expect("Serialization should succeed");
         let encoded = general_purpose::STANDARD.encode(json);
+        assert!(!plugin.check_token(&encoded));
+    }
+
+    #[test]
+    fn zero_expires_is_rejected_at_validation() {
+        assert!(
+            PluginConfig::try_from(serde_json::json!({
+                "key": "unit-test-key",
+                "expires": 0,
+            }))
+            .is_err(),
+            "expires=0 must be rejected so tokens cannot become permanently valid"
+        );
+        assert!(validate_csrf_config(&serde_json::json!({
+            "key": "unit-test-key",
+            "expires": 0,
+        }))
+        .is_err());
+        assert!(PluginConfig::try_from(serde_json::json!({
+            "key": "unit-test-key",
+            "expires": 1,
+        }))
+        .is_ok());
+    }
+
+    #[test]
+    fn zero_ttl_plugin_rejects_aged_token() {
+        // Defense in depth for configs built bypassing validation: a
+        // zero-TTL plugin must not honor aged tokens forever.
+        let plugin = build_plugin(0);
+        let expires = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("System time should be available")
+            .as_secs()
+            .saturating_sub(10);
+        let random = "0123456789abcdef0123456789abcdef".to_string();
+        let sign = plugin.gen_sign(&random, expires).expect("valid key");
+        let token = CsrfToken {
+            random,
+            expires,
+            sign,
+        };
+        let encoded = general_purpose::STANDARD.encode(serde_json::to_string(&token).unwrap());
         assert!(!plugin.check_token(&encoded));
     }
 

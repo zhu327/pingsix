@@ -70,6 +70,7 @@ use pingora_core::upstreams::peer::HttpPeer;
 use pingora_error::{Error, ErrorType, Result};
 use pingora_http::RequestHeader;
 use pingora_proxy::Session;
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -421,16 +422,27 @@ impl ProxyPlugin for PluginAiProxy {
             return Ok(());
         }
 
-        // Provider path + merged query.
-        let query = merged_query(
-            upstream_request.uri.query(),
-            &self.endpoint.query,
-            &self.config.auth.query,
-        );
-        let path_query = match query {
-            Some(query) => format!("{}?{}", self.endpoint.path, query),
-            None => self.endpoint.path.clone(),
-        };
+        // Provider path + merged query. With no static query sources the
+        // client query passes through verbatim — skip the parse/dedup/
+        // re-serialize round-trip `merged_query` would otherwise do.
+        let path_query: Cow<'_, str> =
+            if self.endpoint.query.is_empty() && self.config.auth.query.is_empty() {
+                match upstream_request.uri.query() {
+                    Some(query) if !query.is_empty() => {
+                        Cow::Owned(format!("{}?{}", self.endpoint.path, query))
+                    }
+                    _ => Cow::Borrowed(self.endpoint.path.as_str()),
+                }
+            } else {
+                match merged_query(
+                    upstream_request.uri.query(),
+                    &self.endpoint.query,
+                    &self.config.auth.query,
+                ) {
+                    Some(query) => Cow::Owned(format!("{}?{}", self.endpoint.path, query)),
+                    None => Cow::Borrowed(self.endpoint.path.as_str()),
+                }
+            };
         let uri: http::Uri = path_query.parse().map_err(|error| {
             ProxyError::Configuration(format!(
                 "ai-proxy: invalid target URI '{path_query}': {error}"
@@ -485,13 +497,17 @@ impl ProxyPlugin for PluginAiProxy {
         if !self.owns_request(ctx) {
             return Ok(());
         }
+        // `owns_request` already proved the state is present; this defensive
+        // branch keeps any future regression from panicking mid-body-stream
+        // (the chunk is left untouched and passes through untransformed).
+        let Some(state) = ctx.get_mut::<AiProxyRequestState>(CTX_KEY_STATE) else {
+            log::debug!("ai-proxy: request state missing in body filter; skipping transform");
+            return Ok(());
+        };
 
         // Swallow client chunks into the per-request buffer; nothing reaches
         // the provider before the transform (request-validation pattern).
         if let Some(chunk) = body.take() {
-            let state = ctx
-                .get_mut::<AiProxyRequestState>(CTX_KEY_STATE)
-                .expect("ai-proxy state present (ownership checked above)");
             state.body.extend_from_slice(&chunk);
             if state.body.len() as u64 > self.config.max_req_body_size {
                 log::debug!(
@@ -518,12 +534,7 @@ impl ProxyPlugin for PluginAiProxy {
         }
 
         // End of body: take the buffered bytes back out and transform.
-        let buffer = std::mem::take(
-            &mut ctx
-                .get_mut::<AiProxyRequestState>(CTX_KEY_STATE)
-                .expect("ai-proxy state present (ownership checked above)")
-                .body,
-        );
+        let buffer = std::mem::take(&mut state.body);
 
         let transformed = match transform::transform_request(
             &buffer,
@@ -545,9 +556,6 @@ impl ProxyPlugin for PluginAiProxy {
             }
         };
 
-        let state = ctx
-            .get_mut::<AiProxyRequestState>(CTX_KEY_STATE)
-            .expect("ai-proxy state present (ownership checked above)");
         state.streaming = transformed.streaming;
         // Generic marker: the client-format body has been replaced with the
         // provider-format one; client-format body schemas no longer apply

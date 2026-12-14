@@ -232,6 +232,14 @@ impl RuntimeStore {
         self.current.load_full()
     }
 
+    /// Zero-atomic snapshot borrow for synchronous hot-path reads (route
+    /// matching, TLS SNI selection). Uses `ArcSwap::load`'s thread-local
+    /// guard slot instead of the shared `Arc` refcount that `load_full`
+    /// bumps on every request/handshake.
+    pub fn load_guard(&self) -> arc_swap::Guard<Arc<RuntimeSnapshot>> {
+        self.current.load()
+    }
+
     /// Publish a compiled snapshot and incrementally reconcile health checks.
     ///
     /// Order:

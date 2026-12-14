@@ -7,6 +7,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     hash::{Hash, Hasher},
+    sync::Arc,
 };
 
 /// Upper bound on tracked keys across all shards.
@@ -27,41 +28,56 @@ pub(crate) fn shard_idx(key: &str) -> usize {
 }
 
 /// Recency index for one shard's entries.
+///
+/// Both indexes share one `Arc<str>` allocation per key: touching an
+/// existing key (the hot path — limiter keys repeat per request) is
+/// allocation-free, just a token swap in each index. Only the first touch
+/// of a key allocates, and `pop_oldest`/`restore` move the shared `Arc`
+/// instead of cloning strings.
 #[derive(Default)]
 pub(crate) struct TouchOrder {
-    oldest: BTreeMap<u64, String>,
-    touches: HashMap<String, u64>,
+    oldest: BTreeMap<u64, Arc<str>>,
+    touches: HashMap<Arc<str>, u64>,
     next_touch: u64,
 }
 
 impl TouchOrder {
     /// Mark an entry as most recently used, replacing its former token.
-    ///
-    /// This clones the key string into both LRU indexes (`oldest` and
-    /// `touches`) on every touch. Deliberate simplicity: the two short-lived
-    /// clones per limited request were measured as acceptable next to the
-    /// limiter's own hashing, so no index-by-identity structure is warranted.
     pub(crate) fn touch(&mut self, key: &str) {
-        if let Some(previous_touch) = self.touches.remove(key) {
-            self.oldest.remove(&previous_touch);
-        }
         self.next_touch = self.next_touch.wrapping_add(1);
         if self.next_touch == 0 {
             self.next_touch = 1;
         }
-        self.oldest.insert(self.next_touch, key.to_string());
-        self.touches.insert(key.to_string(), self.next_touch);
+        let next = self.next_touch;
+        match self.touches.get_mut(key) {
+            Some(slot) => {
+                let previous = std::mem::replace(slot, next);
+                // Move the existing `Arc<str>` directly from the old BTreeMap
+                // entry to the new one: zero second HashMap probe and zero
+                // atomic refcount churn.
+                let shared = self
+                    .oldest
+                    .remove(&previous)
+                    .unwrap_or_else(|| Arc::from(key));
+                self.oldest.insert(next, shared);
+            }
+            None => {
+                let shared: Arc<str> = Arc::from(key);
+                self.oldest.insert(next, shared.clone());
+                self.touches.insert(shared, next);
+            }
+        }
     }
 
     /// Remove and return the current oldest entry, if any.
-    pub(crate) fn pop_oldest(&mut self) -> Option<(u64, String)> {
+    pub(crate) fn pop_oldest(&mut self) -> Option<(u64, Arc<str>)> {
         let entry = self.oldest.pop_first()?;
-        self.touches.remove(&entry.1);
+        self.touches.remove(entry.1.as_ref());
         Some(entry)
     }
 
     /// Restore an entry that did not meet its limiter-specific eviction rule.
-    pub(crate) fn restore(&mut self, touch: u64, key: String) {
+    pub(crate) fn restore(&mut self, touch: u64, key: Arc<str>) {
         self.oldest.insert(touch, key.clone());
         self.touches.insert(key, touch);
     }
@@ -78,8 +94,8 @@ mod tests {
         order.touch("second");
         order.touch("first");
 
-        assert_eq!(order.pop_oldest(), Some((2, "second".into())));
-        assert_eq!(order.pop_oldest(), Some((3, "first".into())));
+        assert_eq!(order.pop_oldest(), Some((2, Arc::from("second"))));
+        assert_eq!(order.pop_oldest(), Some((3, Arc::from("first"))));
         assert_eq!(order.pop_oldest(), None);
     }
 

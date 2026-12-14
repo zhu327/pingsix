@@ -89,8 +89,13 @@ impl CandidateSnapshot {
 
         let mut upstreams = HashMap::with_capacity(config.upstreams.len());
         for (id, upstream) in config.upstreams {
-            log::info!("Configuring upstream: {id}");
-            let arc = match plan.upstream_decision(&id) {
+            let decision = plan.upstream_decision(&id);
+            if matches!(decision, ResourceDecision::Rebuild) {
+                log::info!("Configuring upstream: {id}");
+            } else {
+                log::debug!("Reusing upstream: {id}");
+            }
+            let arc = match decision {
                 ResourceDecision::Reuse(existing) => existing,
                 ResourceDecision::Rebuild => Arc::new(ProxyUpstream::build(
                     upstream,
@@ -109,8 +114,13 @@ impl CandidateSnapshot {
 
         let mut services = HashMap::with_capacity(config.services.len());
         for (id, service) in config.services {
-            log::info!("Configuring service: {id}");
-            let arc = match plan.service_decision(&id) {
+            let decision = plan.service_decision(&id);
+            if matches!(decision, ResourceDecision::Rebuild) {
+                log::info!("Configuring service: {id}");
+            } else {
+                log::debug!("Reusing service: {id}");
+            }
+            let arc = match decision {
                 ResourceDecision::Reuse(existing) => existing,
                 ResourceDecision::Rebuild => Arc::new(ProxyService::build(
                     service, &upstreams, prepared, defaults, resolver,
@@ -121,8 +131,13 @@ impl CandidateSnapshot {
 
         let mut global_rules = HashMap::with_capacity(config.global_rules.len());
         for (id, rule) in config.global_rules {
-            log::info!("Configuring global rule: {id}");
-            let arc = match plan.global_rule_decision(&id) {
+            let decision = plan.global_rule_decision(&id);
+            if matches!(decision, ResourceDecision::Rebuild) {
+                log::info!("Configuring global rule: {id}");
+            } else {
+                log::debug!("Reusing global rule: {id}");
+            }
+            let arc = match decision {
                 ResourceDecision::Reuse(existing) => existing,
                 ResourceDecision::Rebuild => Arc::new(ProxyGlobalRule::build(
                     rule, &upstreams, prepared, defaults, resolver,
@@ -133,12 +148,17 @@ impl CandidateSnapshot {
 
         let mut routes = HashMap::with_capacity(config.routes.len());
         for (id, route) in config.routes {
-            log::info!("Configuring route: {id}");
+            let decision = plan.route_decision(&id);
+            if matches!(decision, ResourceDecision::Rebuild) {
+                log::info!("Configuring route: {id}");
+            } else {
+                log::debug!("Reusing route: {id}");
+            }
             // The plan's route decision already encodes that the service this
             // route binds to was itself reused and that every named upstream
             // the route references was reused, so no per-route service Arc or
             // dependency re-check is needed here.
-            let arc = match plan.route_decision(&id) {
+            let arc = match decision {
                 ResourceDecision::Reuse(existing) => existing,
                 ResourceDecision::Rebuild => Arc::new(ProxyRoute::build(
                     route, &upstreams, &services, prepared, defaults, resolver,
@@ -149,8 +169,13 @@ impl CandidateSnapshot {
 
         let mut ssls = HashMap::with_capacity(config.ssls.len());
         for (id, ssl) in config.ssls {
-            log::info!("Configuring ssl: {id}");
-            let arc = match plan.ssl_decision(&id) {
+            let decision = plan.ssl_decision(&id);
+            if matches!(decision, ResourceDecision::Rebuild) {
+                log::info!("Configuring ssl: {id}");
+            } else {
+                log::debug!("Reusing ssl: {id}");
+            }
+            let arc = match decision {
                 ResourceDecision::Reuse(existing) => existing,
                 ResourceDecision::Rebuild => Arc::new(ProxySSL::try_from(ssl)?),
             };

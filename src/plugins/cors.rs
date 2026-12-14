@@ -276,6 +276,7 @@ impl PluginConfig {
             allow_headers: self.allow_headers,
             expose_headers: self.expose_headers,
             max_age: self.max_age,
+            max_age_value: self.max_age.to_string(),
             allow_credential: self.allow_credential,
             allow_origins_by_regex: compiled_regexes,
             allow_origins_set,
@@ -320,6 +321,9 @@ pub struct OptimizedPluginConfig {
     pub allow_headers: String,
     pub expose_headers: Option<String>,
     pub max_age: i32,
+    /// `max_age` pre-rendered once at compile time (the response path
+    /// previously allocated this Decimal string on every response).
+    pub max_age_value: String,
     pub allow_credential: bool,
     pub allow_origins_by_regex: Option<Vec<Arc<Regex>>>,
     pub allow_origins_set: Option<HashSet<String>>, // Pre-compiled for faster lookup
@@ -441,29 +445,28 @@ impl PluginCors {
             resp.insert_header(header::ACCESS_CONTROL_ALLOW_CREDENTIALS, "true")?;
         }
 
-        let methods = if self.config.allow_methods == "**" {
-            "GET,POST,PUT,DELETE,PATCH,OPTIONS,HEAD".to_string()
+        let methods: &str = if self.config.allow_methods == "**" {
+            "GET,POST,PUT,DELETE,PATCH,OPTIONS,HEAD"
         } else {
-            self.config.allow_methods.clone()
+            self.config.allow_methods.as_str()
         };
         resp.insert_header(header::ACCESS_CONTROL_ALLOW_METHODS, methods)?;
 
-        let headers = if self.config.allow_headers == "**" {
+        let headers: &str = if self.config.allow_headers == "**" {
             request::get_req_header_value(
                 session.req_header(),
                 header::ACCESS_CONTROL_REQUEST_HEADERS.as_str(),
             )
             .unwrap_or_default()
-            .to_string()
         } else {
-            self.config.allow_headers.clone()
+            self.config.allow_headers.as_str()
         };
         let dynamic_allow_headers = self.config.allow_headers == "**";
         resp.insert_header(header::ACCESS_CONTROL_ALLOW_HEADERS, headers)?;
 
         resp.insert_header(
             header::ACCESS_CONTROL_MAX_AGE,
-            self.config.max_age.to_string(),
+            self.config.max_age_value.as_str(),
         )?;
 
         if let Some(expose) = &self.config.expose_headers {
@@ -578,6 +581,12 @@ fn headers_are_allowed(allowed: &str, requested: &str) -> bool {
 
 /// Merge a vary token into an existing Vary header without duplicates.
 fn merge_vary(resp: &mut ResponseHeader, name: &str) -> Result<()> {
+    // Fast path: no existing `Vary` header (the common case) inserts the
+    // value directly — no Vec/HashSet/string join allocation.
+    if resp.headers.get_all(header::VARY).iter().next().is_none() {
+        resp.insert_header(header::VARY, name)?;
+        return Ok(());
+    }
     let mut values: Vec<String> = resp
         .headers
         .get_all(header::VARY)

@@ -22,13 +22,13 @@ use pingora_core::upstreams::peer::HttpPeer;
 use pingora_error::{Error, ErrorSource, ErrorType, Result};
 use pingora_http::{RequestHeader, ResponseHeader};
 use pingora_proxy::{FailToProxy, ProxyHttp, Session};
-use prometheus::{register_int_counter_vec, IntCounterVec};
+use prometheus::{register_int_counter_vec, IntCounter, IntCounterVec};
 
 use crate::{
     config::{self, CacheDefaults},
     core::{
-        CompiledPluginPipeline, PassiveOutcome, ProxyContext, ProxyError, ProxyPluginExecutor,
-        RouteContext, UpstreamSelection,
+        CompiledPluginPipeline, PassiveOutcome, PluginPhases, ProxyContext, ProxyError,
+        ProxyPluginExecutor, RouteContext, UpstreamSelection,
     },
     plugins::cache::{
         http::{
@@ -66,6 +66,28 @@ static CACHE_REQUESTS: Lazy<IntCounterVec> = Lazy::new(|| {
         &["outcome", "scope"]
     )
     .expect("cache metric registration must succeed")
+});
+
+/// Pre-bound cache outcome counters (the `outcome`/`scope` label set is
+/// closed and tiny). Resolving the child once avoids a `Vec` label hash +
+/// `RwLock` lookup on every cached response; the hot path is a single
+/// atomic increment on the cached handle.
+struct CacheOutcomeCounters {
+    hit: IntCounter,
+    miss: IntCounter,
+    stale: IntCounter,
+    expired: IntCounter,
+    revalidated: IntCounter,
+    bypass: IntCounter,
+}
+
+static CACHE_OUTCOMES: Lazy<CacheOutcomeCounters> = Lazy::new(|| CacheOutcomeCounters {
+    hit: CACHE_REQUESTS.with_label_values(&["hit", "local"]),
+    miss: CACHE_REQUESTS.with_label_values(&["miss", "local"]),
+    stale: CACHE_REQUESTS.with_label_values(&["stale", "local"]),
+    expired: CACHE_REQUESTS.with_label_values(&["expired", "local"]),
+    revalidated: CACHE_REQUESTS.with_label_values(&["revalidated", "local"]),
+    bypass: CACHE_REQUESTS.with_label_values(&["bypass", "local"]),
 });
 
 /// Instance-owned response-cache infrastructure.
@@ -143,28 +165,40 @@ impl ProxyHttp for HttpService {
 
     /// Handle the incoming request before any downstream module is executed.
     async fn early_request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<()> {
-        let original_headers = &session.req_header().headers;
         ctx.original_request_had_credentials =
-            headers_indicate_shared_cache_credentials(original_headers);
-        if ctx.original_request_had_credentials {
-            ctx.request_has_credentials = true;
-            // Capture the credential digest from the ORIGINAL headers before
-            // any plugin (auth plugin `hide_credentials`, proxy-rewrite header
-            // removal) can strip them; shared-cache consumer isolation reads
-            // it later when the cache key is built.
+            headers_indicate_shared_cache_credentials(&session.req_header().headers);
+        ctx.request_has_credentials = ctx.original_request_had_credentials;
+
+        // Load one immutable runtime snapshot for all data-plane configuration
+        // used here, via the zero-atomic guard: route matching only extracts
+        // owned `Arc`s (global executor, matched route), so the guard is
+        // dropped before any `.await`.
+        let (global_plugins, route_match) = {
+            let runtime = self.runtime.load_guard();
+            let global_plugins = runtime.global_plugins.clone();
+            // Preflight fallback eligibility (route/service/global CORS) is
+            // compiled into the route matcher at snapshot build time.
+            let route_match = match runtime.route_matcher.match_request(session) {
+                Some(route_match) => Some(route_match),
+                None => runtime.route_matcher.match_preflight(session),
+            };
+            (global_plugins, route_match)
+        };
+
+        // Only hash credentials when an applicable layer actually enables
+        // shared-cache consumer isolation; route matching above does not
+        // mutate headers, so the digest is still captured from the ORIGINAL
+        // headers before any plugin can strip them.
+        let needs_credential_digest = global_plugins.needs_credential_digest()
+            || route_match
+                .as_ref()
+                .is_some_and(|(_, route)| route.needs_credential_digest());
+        ctx.needs_credential_digest = needs_credential_digest;
+        if needs_credential_digest && ctx.original_request_had_credentials {
             ctx.original_credential_digest =
                 Some(credential_cache_key_component(session.req_header()));
         }
 
-        // Load one immutable runtime snapshot for all data-plane configuration used here.
-        let runtime = self.runtime.load();
-        let global_plugins = runtime.global_plugins.clone();
-        // Preflight fallback eligibility (route/service/global CORS) is
-        // compiled into the route matcher at snapshot build time.
-        let route_match = match runtime.route_matcher.match_request(session) {
-            Some(route_match) => Some(route_match),
-            None => runtime.route_matcher.match_preflight(session),
-        };
         if let Some((route_params, route)) = route_match {
             let executor = route.build_plugin_executor();
             ctx.route_params = Some(route_params);
@@ -175,6 +209,9 @@ impl ProxyHttp for HttpService {
                 CompiledPluginPipeline::new(global_plugins, ProxyPluginExecutor::default_shared());
         }
 
+        if !ctx.pipeline.has_phase(PluginPhases::EARLY_REQUEST) {
+            return Ok(());
+        }
         // Execute global rule plugins, then route/service plugins.
         let pipeline = ctx.pipeline.clone();
         pipeline.early_request_filter(session, ctx).await
@@ -195,6 +232,9 @@ impl ProxyHttp for HttpService {
             return Ok(true);
         }
 
+        if !ctx.pipeline.has_phase(PluginPhases::REQUEST) {
+            return Ok(false);
+        }
         // Execute global rule plugins, then route/service plugins. The pipeline
         // is cloned out of `ctx` so its phase methods can borrow `ctx` mutably.
         let pipeline = ctx.pipeline.clone();
@@ -229,11 +269,10 @@ impl ProxyHttp for HttpService {
                 .get_mut::<HttpPeer>()
                 .ok_or_else(|| ProxyError::Internal("Peer missing".into()))?
                 .clone();
-            let selected_backend = backend.clone();
             UpstreamSelection {
                 peer: Box::new(peer),
                 upstream,
-                backend: selected_backend,
+                backend,
             }
         } else {
             let route = ctx
@@ -266,8 +305,10 @@ impl ProxyHttp for HttpService {
         }
 
         // (4) Plugin-owned peer policy.
-        let pipeline = ctx.pipeline.clone();
-        pipeline.upstream_peer_filter(session, &mut peer, ctx)?;
+        if ctx.pipeline.has_phase(PluginPhases::UPSTREAM_PEER) {
+            let pipeline = ctx.pipeline.clone();
+            pipeline.upstream_peer_filter(session, &mut peer, ctx)?;
+        }
 
         Ok(peer)
     }
@@ -279,10 +320,12 @@ impl ProxyHttp for HttpService {
         upstream_request: &mut RequestHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
-        let pipeline = ctx.pipeline.clone();
-        pipeline
-            .upstream_request_filter(session, upstream_request, ctx)
-            .await?;
+        if ctx.pipeline.has_phase(PluginPhases::UPSTREAM_REQUEST) {
+            let pipeline = ctx.pipeline.clone();
+            pipeline
+                .upstream_request_filter(session, upstream_request, ctx)
+                .await?;
+        }
 
         // Rewrite host header
         // Priority: upstream_override > route upstream
@@ -324,23 +367,24 @@ impl ProxyHttp for HttpService {
         // Add X-Cache-Status header logic
         if let Some(settings) = ctx.get::<Arc<CacheSettings>>(CTX_KEY_CACHE_SETTINGS) {
             let cache_phase = session.cache.phase();
-            let status_str = match cache_phase {
-                CachePhase::Hit => "HIT",
-                CachePhase::Miss => "MISS",
-                CachePhase::Stale => "STALE",
-                CachePhase::Expired => "EXPIRED",
-                CachePhase::Revalidated => "REVALIDATED",
-                _ => "BYPASS",
+            let (status_str, counter) = match cache_phase {
+                CachePhase::Hit => ("HIT", &CACHE_OUTCOMES.hit),
+                CachePhase::Miss => ("MISS", &CACHE_OUTCOMES.miss),
+                CachePhase::Stale => ("STALE", &CACHE_OUTCOMES.stale),
+                CachePhase::Expired => ("EXPIRED", &CACHE_OUTCOMES.expired),
+                CachePhase::Revalidated => ("REVALIDATED", &CACHE_OUTCOMES.revalidated),
+                _ => ("BYPASS", &CACHE_OUTCOMES.bypass),
             };
-            CACHE_REQUESTS
-                .with_label_values(&[&status_str.to_ascii_lowercase(), "local"])
-                .inc();
+            counter.inc();
             if !settings.hide_cache_headers {
                 upstream_response.insert_header("X-Cache-Status", status_str)?;
                 upstream_response.insert_header("X-Cache-Scope", "local")?;
             }
         }
 
+        if !ctx.pipeline.has_phase(PluginPhases::RESPONSE) {
+            return Ok(());
+        }
         let pipeline = ctx.pipeline.clone();
         pipeline
             .response_filter(session, upstream_response, ctx)
@@ -354,6 +398,9 @@ impl ProxyHttp for HttpService {
         end_of_stream: bool,
         ctx: &mut Self::CTX,
     ) -> Result<Option<Duration>> {
+        if !ctx.pipeline.has_phase(PluginPhases::RESPONSE_BODY) {
+            return Ok(None);
+        }
         let pipeline = ctx.pipeline.clone();
         pipeline.response_body_filter(session, body, end_of_stream, ctx)?;
         Ok(None)
@@ -368,6 +415,9 @@ impl ProxyHttp for HttpService {
         end_of_stream: bool,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
+        if !ctx.pipeline.has_phase(PluginPhases::REQUEST_BODY) {
+            return Ok(());
+        }
         let pipeline = ctx.pipeline.clone();
         pipeline
             .request_body_filter(session, body, end_of_stream, ctx)
@@ -462,6 +512,9 @@ impl ProxyHttp for HttpService {
     }
 
     async fn logging(&self, session: &mut Session, e: Option<&Error>, ctx: &mut Self::CTX) {
+        if !ctx.pipeline.has_phase(PluginPhases::LOGGING) {
+            return;
+        }
         let pipeline = ctx.pipeline.clone();
         pipeline.logging(session, e, ctx).await;
     }

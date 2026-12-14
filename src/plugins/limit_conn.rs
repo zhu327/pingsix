@@ -15,8 +15,8 @@
 use std::{
     borrow::Cow,
     sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc,
     },
     time::{Duration, Instant},
 };
@@ -111,7 +111,31 @@ fn decide(count: usize, conn: u32, burst: u32, unit_delay: f64) -> Decision {
 /// finishes (success or failure), mirroring Guide L38's `Guard` pattern.
 struct ConnState {
     count: AtomicUsize,
-    unit_delay: Mutex<f64>,
+    /// Exponentially-averaged unit delay, stored as `f64::to_bits` so both
+    /// the per-request read and the logging-phase EMA update are lock-free.
+    unit_delay: AtomicU64,
+}
+
+impl ConnState {
+    fn unit_delay(&self) -> f64 {
+        f64::from_bits(self.unit_delay.load(Ordering::Relaxed))
+    }
+
+    fn update_unit_delay(&self, latency_secs: f64) {
+        let mut current = self.unit_delay();
+        loop {
+            let next = (latency_secs + current) / 2.0;
+            match self.unit_delay.compare_exchange_weak(
+                current.to_bits(),
+                next.to_bits(),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = f64::from_bits(actual),
+            }
+        }
+    }
 }
 
 /// Request-scoped state released by the reliable `logging` lifecycle hook.
@@ -151,12 +175,7 @@ impl ConnGuard {
                 .elapsed()
                 .saturating_sub(self.slept_delay)
                 .as_secs_f64();
-            let mut unit_delay = self
-                .state
-                .unit_delay
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            *unit_delay = (latency + *unit_delay) / 2.0;
+            self.state.update_unit_delay(latency);
         }
     }
 
@@ -383,7 +402,7 @@ impl PluginLimitConn {
             .or_insert_with(|| {
                 Arc::new(ConnState {
                     count: AtomicUsize::new(0),
-                    unit_delay: Mutex::new(self.config.default_conn_delay),
+                    unit_delay: AtomicU64::new(self.config.default_conn_delay.to_bits()),
                 })
             })
             .clone()
@@ -421,7 +440,13 @@ impl ProxyPlugin for PluginLimitConn {
         for limit in limits {
             let state = self.get_or_insert_counter(limit.key.as_ref());
             let count = state.count.fetch_add(1, Ordering::Relaxed) + 1;
-            let unit_delay = *state.unit_delay.lock().unwrap_or_else(|e| e.into_inner());
+            // The delay estimate only influences the burst-delay branch;
+            // pass/discard decisions never read it.
+            let unit_delay = if count > limit.conn as usize {
+                state.unit_delay()
+            } else {
+                0.0
+            };
 
             match decide(count, limit.conn, limit.burst, unit_delay) {
                 Decision::Pass => {
@@ -521,7 +546,7 @@ mod tests {
     fn guard_decrements_counter_on_drop() {
         let state = Arc::new(ConnState {
             count: AtomicUsize::new(1),
-            unit_delay: Mutex::new(0.1),
+            unit_delay: AtomicU64::new(0.1f64.to_bits()),
         });
         ConnGuard::new(state.clone()).leave(false);
         assert_eq!(state.count.load(Ordering::Relaxed), 0);
@@ -533,7 +558,7 @@ mod tests {
         // without `leave()`, but the in-flight slot must still be released.
         let state = Arc::new(ConnState {
             count: AtomicUsize::new(1),
-            unit_delay: Mutex::new(0.1),
+            unit_delay: AtomicU64::new(0.1f64.to_bits()),
         });
         drop(ConnGuard::new(state.clone()));
         assert_eq!(state.count.load(Ordering::Relaxed), 0);
@@ -543,7 +568,7 @@ mod tests {
     fn guard_release_is_idempotent() {
         let state = Arc::new(ConnState {
             count: AtomicUsize::new(1),
-            unit_delay: Mutex::new(0.1),
+            unit_delay: AtomicU64::new(0.1f64.to_bits()),
         });
         let guard = ConnGuard::new(state.clone());
         guard.leave(false);
@@ -559,11 +584,11 @@ mod tests {
         // throttling never inflates the estimated service latency.
         let plain_state = Arc::new(ConnState {
             count: AtomicUsize::new(1),
-            unit_delay: Mutex::new(1.0),
+            unit_delay: AtomicU64::new(1.0f64.to_bits()),
         });
         let delayed_state = Arc::new(ConnState {
             count: AtomicUsize::new(1),
-            unit_delay: Mutex::new(1.0),
+            unit_delay: AtomicU64::new(1.0f64.to_bits()),
         });
 
         let mut delayed = ConnGuard::new(delayed_state.clone());
@@ -577,10 +602,10 @@ mod tests {
         plain.leave(true);
 
         // Delayed guard: latency clamps to 0 -> EMA = (0 + 1.0) / 2.
-        assert_eq!(*delayed_state.unit_delay.lock().unwrap(), 0.5);
+        assert_eq!(delayed_state.unit_delay(), 0.5);
         // Plain guard: real service time elapsed -> EMA strictly larger.
         // (Before the fix both guards fed the same inflated latency.)
-        assert!(*plain_state.unit_delay.lock().unwrap() > 0.5);
+        assert!(plain_state.unit_delay() > 0.5);
     }
 
     #[test]

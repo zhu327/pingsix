@@ -126,7 +126,7 @@ impl Config {
 
     /// Parses YAML configuration string with comprehensive validation.
     pub fn from_yaml(conf_str: &str) -> Result<Self> {
-        let file: ConfigFile = serde_yml::from_str(conf_str)
+        let file: ConfigFile = noyalib::compat::serde_yaml::from_str(conf_str)
             .or_err_with(ReadError, || "Unable to parse yaml configuration")?;
 
         // Static resource sections: schema-validate each entry, require
@@ -163,7 +163,7 @@ impl Config {
         // Best-effort unrecognized-field warnings for static YAML resources.
         // Unknown fields are still accepted (ingress metadata compatibility);
         // this only logs likely typos of behavior fields.
-        if let Ok(graph) = serde_yml::from_str::<JsonValue>(conf_str) {
+        if let Ok(graph) = noyalib::compat::serde_yaml::from_str::<JsonValue>(conf_str) {
             schema::warn_static_resources(&graph);
         }
 
@@ -173,7 +173,7 @@ impl Config {
     /// Serializes configuration back to YAML format for debugging or export.
     #[cfg(test)]
     pub fn to_yaml(&self) -> String {
-        serde_yml::to_string(self).unwrap_or_else(|e| {
+        noyalib::compat::serde_yaml::to_string(self).unwrap_or_else(|e| {
             log::error!("Failed to serialize config to YAML: {e}");
             String::new()
         })
@@ -257,7 +257,12 @@ impl DataEncryption {
 /// resource type delegates to its own `#[derive(EncryptFields)]` implementation,
 /// so marking a new secret field with `#[encrypt]` on the struct wires up all
 /// three paths at once — no changes here, and no separate redaction list.
-/// Unknown resource types pass through unchanged.
+///
+/// Unknown resource types fail closed for encrypt/decrypt: a newly added
+/// resource kind that forgets to register here must surface an error at
+/// write/load time instead of storing secrets as plaintext in etcd.
+/// Redaction stays a no-op (it performs no crypto and has no secret leaves
+/// to mask for a type this binary does not know).
 pub fn transform_resource_secrets(
     keyring: &crate::utils::encryption::KeyringService,
     resource_type: &str,
@@ -271,7 +276,12 @@ pub fn transform_resource_secrets(
         "routes" => Route::transform_secrets(value, op, keyring),
         "services" => Service::transform_secrets(value, op, keyring),
         "global_rules" => GlobalRule::transform_secrets(value, op, keyring),
-        _ => Ok(()),
+        _ => match op {
+            SecretOp::Redact => Ok(()),
+            SecretOp::Encrypt | SecretOp::Decrypt => Err(crate::core::ProxyError::Configuration(
+                format!("Unknown resource type '{resource_type}' for secret transform"),
+            )),
+        },
     }
 }
 

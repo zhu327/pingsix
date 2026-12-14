@@ -141,13 +141,13 @@ impl PluginUriBlocker {
 }
 
 /// The request URI as nginx sees `$request_uri`: raw path plus query string.
-fn request_uri(session: &Session) -> String {
-    let uri = session
+fn request_uri(session: &Session) -> &str {
+    session
         .req_header()
         .uri
         .path_and_query()
-        .map(|pq| pq.as_str());
-    uri.unwrap_or_default().to_string()
+        .map(|pq| pq.as_str())
+        .unwrap_or_default()
 }
 
 #[async_trait]
@@ -166,7 +166,7 @@ impl ProxyPlugin for PluginUriBlocker {
         _ctx: &mut ProxyContext,
     ) -> Result<FilterVerdict> {
         let uri = request_uri(session);
-        if self.matched_matcher().is_match(&uri) {
+        if self.matched_matcher().is_match(uri) {
             log::debug!("uri-blocker: blocked request URI '{uri}'");
             let body = self.config.rejected_msg.as_ref().map(|msg| {
                 serde_json::to_string(&serde_json::json!({ "error_msg": msg }))

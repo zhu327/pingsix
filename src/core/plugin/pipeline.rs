@@ -58,6 +58,13 @@ pub trait RouteContext: Send + Sync {
     /// Build plugin executor for this route.
     fn build_plugin_executor(&self) -> Arc<ProxyPluginExecutor>;
 
+    /// Whether any plugin in this route's (route+service) executor needs the
+    /// per-request credential digest. Compiled at build time so the service
+    /// only hashes credentials when shared-cache isolation is in play.
+    fn needs_credential_digest(&self) -> bool {
+        false
+    }
+
     /// Resolve upstream for this route.
     fn resolve_upstream(&self) -> Option<Arc<dyn UpstreamSelector>>;
 
@@ -153,6 +160,13 @@ pub struct ProxyContext {
     /// (covers carriers beyond the standard headers: custom headers, query
     /// params, cookies). Multiple auth plugins combine order-sensitively.
     pub noted_credential_digest: Option<String>,
+    /// Whether credential digests are required for this request (some
+    /// applicable plugin enables shared-cache consumer isolation). Set by
+    /// the service during `early_request_filter` from the compiled
+    /// global/route layers. Defaults to `true` so directly-constructed
+    /// contexts (tests, embedders) keep the legacy always-digest behavior;
+    /// the service path always overwrites it with the precise value.
+    pub needs_credential_digest: bool,
     /// Custom variables available to plugins (type-erased, thread-safe).
     /// Lazily allocated because many requests never store plugin variables.
     pub vars: Option<HashMap<String, Box<dyn Any + Send + Sync>>>,
@@ -174,6 +188,7 @@ impl Default for ProxyContext {
             request_has_credentials: false,
             original_credential_digest: None,
             noted_credential_digest: None,
+            needs_credential_digest: true,
             vars: None,
         }
     }
@@ -192,6 +207,9 @@ impl ProxyContext {
     /// the credential from the upstream request. Multiple auth plugins on
     /// one request combine order-sensitively.
     pub fn note_request_credential(&mut self, credential: &str) {
+        if !self.needs_credential_digest {
+            return;
+        }
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
         hasher.update(b"pingsix-request-credential-v1\0");
@@ -299,6 +317,13 @@ pub struct ProxyPluginExecutor {
     response_body: Vec<Arc<dyn ProxyPlugin>>,
     logging: Vec<Arc<dyn ProxyPlugin>>,
     upstream_peer: Vec<Arc<dyn ProxyPlugin>>,
+    /// Union of phases whose partition is non-empty, computed at
+    /// construction. Lets the pipeline and service skip empty layers
+    /// without touching any `Arc` or allocating a future.
+    active_phases: PluginPhases,
+    /// Whether any plugin in this layer needs the per-request credential
+    /// digest, precomputed once at construction so the hot path is O(1).
+    needs_credential_digest: bool,
 }
 
 /// Invokes a plugin method on each plugin in sequence (async, propagates Result).
@@ -384,6 +409,24 @@ impl ProxyPluginExecutor {
                 upstream_peer.push(plugin.clone());
             }
         }
+        let mut active_phases = PluginPhases::empty();
+        for (phase, partition) in [
+            (PluginPhases::EARLY_REQUEST, &early_request),
+            (PluginPhases::REQUEST, &request),
+            (PluginPhases::UPSTREAM_REQUEST, &upstream_request),
+            (PluginPhases::REQUEST_BODY, &request_body),
+            (PluginPhases::RESPONSE, &response),
+            (PluginPhases::RESPONSE_BODY, &response_body),
+            (PluginPhases::LOGGING, &logging),
+            (PluginPhases::UPSTREAM_PEER, &upstream_peer),
+        ] {
+            if !partition.is_empty() {
+                active_phases = active_phases.union(phase);
+            }
+        }
+        let needs_credential_digest = plugins
+            .iter()
+            .any(|entry| entry.plugin.needs_credential_digest());
         Self {
             plugins,
             early_request,
@@ -394,6 +437,8 @@ impl ProxyPluginExecutor {
             response_body,
             logging,
             upstream_peer,
+            active_phases,
+            needs_credential_digest,
         }
     }
 
@@ -447,6 +492,136 @@ impl ProxyPluginExecutor {
     pub fn default_shared() -> Arc<Self> {
         DEFAULT_PLUGIN_EXECUTOR.clone()
     }
+
+    /// Phases with at least one plugin in this layer (construction-time).
+    pub fn active_phases(&self) -> PluginPhases {
+        self.active_phases
+    }
+
+    /// Whether this layer has any plugin for a single-bit `phase`.
+    pub fn has_phase(&self, phase: PluginPhases) -> bool {
+        self.active_phases.contains(phase)
+    }
+
+    /// Whether any plugin in this layer needs the credential digest (precomputed).
+    pub fn needs_credential_digest(&self) -> bool {
+        self.needs_credential_digest
+    }
+
+    // Inherent (non-`async_trait`) phase runners. Unlike dispatching through
+    // the `ProxyPlugin` trait object, these never allocate a boxed future
+    // for an empty layer: the pipeline checks `has_phase` first, and each
+    // runner re-checks its partition before iterating.
+
+    pub async fn exec_early_request_filter(
+        &self,
+        session: &mut Session,
+        ctx: &mut ProxyContext,
+    ) -> Result<()> {
+        for_each_plugin_async!(self.early_request, early_request_filter, session, ctx);
+        Ok(())
+    }
+
+    pub async fn exec_request_filter(
+        &self,
+        session: &mut Session,
+        ctx: &mut ProxyContext,
+    ) -> Result<super::FilterVerdict> {
+        for plugin in self.request.iter() {
+            match plugin.request_filter(session, ctx).await? {
+                super::FilterVerdict::Continue => {}
+                verdict => return Ok(verdict),
+            }
+        }
+        Ok(super::FilterVerdict::Continue)
+    }
+
+    pub async fn exec_upstream_request_filter(
+        &self,
+        session: &mut Session,
+        upstream_request: &mut RequestHeader,
+        ctx: &mut ProxyContext,
+    ) -> Result<()> {
+        for_each_plugin_async!(
+            self.upstream_request,
+            upstream_request_filter,
+            session,
+            upstream_request,
+            ctx
+        );
+        Ok(())
+    }
+
+    pub async fn exec_response_filter(
+        &self,
+        session: &mut Session,
+        upstream_response: &mut ResponseHeader,
+        ctx: &mut ProxyContext,
+    ) -> Result<()> {
+        for_each_plugin_async!(
+            self.response,
+            response_filter,
+            session,
+            upstream_response,
+            ctx
+        );
+        Ok(())
+    }
+
+    pub async fn exec_request_body_filter(
+        &self,
+        session: &mut Session,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+        ctx: &mut ProxyContext,
+    ) -> Result<()> {
+        for_each_plugin_async!(
+            self.request_body,
+            request_body_filter,
+            session,
+            body,
+            end_of_stream,
+            ctx
+        );
+        Ok(())
+    }
+
+    pub fn exec_response_body_filter(
+        &self,
+        session: &mut Session,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+        ctx: &mut ProxyContext,
+    ) -> Result<()> {
+        for_each_plugin_sync!(
+            self.response_body,
+            response_body_filter,
+            session,
+            body,
+            end_of_stream,
+            ctx
+        );
+        Ok(())
+    }
+
+    pub fn exec_upstream_peer_filter(
+        &self,
+        session: &mut Session,
+        peer: &mut HttpPeer,
+        ctx: &mut ProxyContext,
+    ) -> Result<()> {
+        for_each_plugin_sync!(self.upstream_peer, upstream_peer_filter, session, peer, ctx);
+        Ok(())
+    }
+
+    pub async fn exec_logging(
+        &self,
+        session: &mut Session,
+        e: Option<&Error>,
+        ctx: &mut ProxyContext,
+    ) {
+        for_each_plugin_async_unit!(self.logging, logging, session, e, ctx);
+    }
 }
 
 #[async_trait]
@@ -467,13 +642,7 @@ impl ProxyPlugin for ProxyPluginExecutor {
         session: &mut Session,
         ctx: &mut ProxyContext,
     ) -> Result<FilterVerdict> {
-        for plugin in self.request.iter() {
-            match plugin.request_filter(session, ctx).await? {
-                FilterVerdict::Continue => {}
-                verdict => return Ok(verdict),
-            }
-        }
-        Ok(FilterVerdict::Continue)
+        self.exec_request_filter(session, ctx).await
     }
 
     async fn early_request_filter(
@@ -481,8 +650,7 @@ impl ProxyPlugin for ProxyPluginExecutor {
         session: &mut Session,
         ctx: &mut ProxyContext,
     ) -> Result<()> {
-        for_each_plugin_async!(self.early_request, early_request_filter, session, ctx);
-        Ok(())
+        self.exec_early_request_filter(session, ctx).await
     }
 
     async fn upstream_request_filter(
@@ -491,14 +659,8 @@ impl ProxyPlugin for ProxyPluginExecutor {
         upstream_request: &mut RequestHeader,
         ctx: &mut ProxyContext,
     ) -> Result<()> {
-        for_each_plugin_async!(
-            self.upstream_request,
-            upstream_request_filter,
-            session,
-            upstream_request,
-            ctx
-        );
-        Ok(())
+        self.exec_upstream_request_filter(session, upstream_request, ctx)
+            .await
     }
 
     async fn response_filter(
@@ -507,14 +669,8 @@ impl ProxyPlugin for ProxyPluginExecutor {
         upstream_response: &mut ResponseHeader,
         ctx: &mut ProxyContext,
     ) -> Result<()> {
-        for_each_plugin_async!(
-            self.response,
-            response_filter,
-            session,
-            upstream_response,
-            ctx
-        );
-        Ok(())
+        self.exec_response_filter(session, upstream_response, ctx)
+            .await
     }
 
     async fn request_body_filter(
@@ -524,15 +680,8 @@ impl ProxyPlugin for ProxyPluginExecutor {
         end_of_stream: bool,
         ctx: &mut ProxyContext,
     ) -> Result<()> {
-        for_each_plugin_async!(
-            self.request_body,
-            request_body_filter,
-            session,
-            body,
-            end_of_stream,
-            ctx
-        );
-        Ok(())
+        self.exec_request_body_filter(session, body, end_of_stream, ctx)
+            .await
     }
 
     fn response_body_filter(
@@ -542,17 +691,7 @@ impl ProxyPlugin for ProxyPluginExecutor {
         end_of_stream: bool,
         ctx: &mut ProxyContext,
     ) -> Result<()> {
-        if !self.response_body.is_empty() {
-            for_each_plugin_sync!(
-                self.response_body,
-                response_body_filter,
-                session,
-                body,
-                end_of_stream,
-                ctx
-            );
-        }
-        Ok(())
+        self.exec_response_body_filter(session, body, end_of_stream, ctx)
     }
 
     fn upstream_peer_filter(
@@ -561,12 +700,11 @@ impl ProxyPlugin for ProxyPluginExecutor {
         peer: &mut HttpPeer,
         ctx: &mut ProxyContext,
     ) -> Result<()> {
-        for_each_plugin_sync!(self.upstream_peer, upstream_peer_filter, session, peer, ctx);
-        Ok(())
+        self.exec_upstream_peer_filter(session, peer, ctx)
     }
 
     async fn logging(&self, session: &mut Session, e: Option<&Error>, ctx: &mut ProxyContext) {
-        for_each_plugin_async_unit!(self.logging, logging, session, e, ctx);
+        self.exec_logging(session, e, ctx).await
     }
 }
 
@@ -585,6 +723,9 @@ static DEFAULT_PLUGIN_PIPELINE: Lazy<Arc<CompiledPluginPipeline>> =
 pub struct CompiledPluginPipeline {
     global: Arc<ProxyPluginExecutor>,
     route: Arc<ProxyPluginExecutor>,
+    /// Union of both layers' active phases, computed at construction.
+    /// `Copy`-cheap to test on every chunk without cloning either `Arc`.
+    active_phases: PluginPhases,
 }
 
 impl Default for CompiledPluginPipeline {
@@ -592,13 +733,36 @@ impl Default for CompiledPluginPipeline {
         Self {
             global: ProxyPluginExecutor::default_shared(),
             route: ProxyPluginExecutor::default_shared(),
+            active_phases: PluginPhases::empty(),
         }
     }
 }
 
 impl CompiledPluginPipeline {
     pub fn new(global: Arc<ProxyPluginExecutor>, route: Arc<ProxyPluginExecutor>) -> Self {
-        Self { global, route }
+        let active_phases = global.active_phases().union(route.active_phases());
+        Self {
+            global,
+            route,
+            active_phases,
+        }
+    }
+
+    /// Phases with at least one plugin in either layer.
+    pub fn active_phases(&self) -> PluginPhases {
+        self.active_phases
+    }
+
+    /// Whether either layer has a plugin for a single-bit `phase`. Callers
+    /// on per-chunk paths test this before cloning the pipeline so empty
+    /// pipelines cost zero atomics and zero allocations.
+    pub fn has_phase(&self, phase: PluginPhases) -> bool {
+        self.active_phases.contains(phase)
+    }
+
+    /// Whether any plugin in either layer needs the credential digest.
+    pub fn needs_credential_digest(&self) -> bool {
+        self.global.needs_credential_digest() || self.route.needs_credential_digest()
     }
 
     /// Shared empty pipeline with no plugins in either layer.
@@ -628,8 +792,16 @@ impl CompiledPluginPipeline {
         session: &mut Session,
         ctx: &mut ProxyContext,
     ) -> Result<()> {
-        self.global.early_request_filter(session, ctx).await?;
-        self.route.early_request_filter(session, ctx).await
+        if !self.has_phase(PluginPhases::EARLY_REQUEST) {
+            return Ok(());
+        }
+        if self.global.has_phase(PluginPhases::EARLY_REQUEST) {
+            self.global.exec_early_request_filter(session, ctx).await?;
+        }
+        if self.route.has_phase(PluginPhases::EARLY_REQUEST) {
+            self.route.exec_early_request_filter(session, ctx).await?;
+        }
+        Ok(())
     }
 
     /// Run global-rule plugins then route/service plugins for `request_filter`.
@@ -646,8 +818,19 @@ impl CompiledPluginPipeline {
         session: &mut Session,
         ctx: &mut ProxyContext,
     ) -> Result<bool> {
-        let verdict = match self.global.request_filter(session, ctx).await? {
-            FilterVerdict::Continue => self.route.request_filter(session, ctx).await?,
+        let global_verdict = if self.global.has_phase(PluginPhases::REQUEST) {
+            self.global.exec_request_filter(session, ctx).await?
+        } else {
+            FilterVerdict::Continue
+        };
+        let verdict = match global_verdict {
+            FilterVerdict::Continue => {
+                if self.route.has_phase(PluginPhases::REQUEST) {
+                    self.route.exec_request_filter(session, ctx).await?
+                } else {
+                    FilterVerdict::Continue
+                }
+            }
             verdict => verdict,
         };
         match verdict {
@@ -666,12 +849,20 @@ impl CompiledPluginPipeline {
         upstream_request: &mut RequestHeader,
         ctx: &mut ProxyContext,
     ) -> Result<()> {
-        self.global
-            .upstream_request_filter(session, upstream_request, ctx)
-            .await?;
-        self.route
-            .upstream_request_filter(session, upstream_request, ctx)
-            .await
+        if !self.has_phase(PluginPhases::UPSTREAM_REQUEST) {
+            return Ok(());
+        }
+        if self.global.has_phase(PluginPhases::UPSTREAM_REQUEST) {
+            self.global
+                .exec_upstream_request_filter(session, upstream_request, ctx)
+                .await?;
+        }
+        if self.route.has_phase(PluginPhases::UPSTREAM_REQUEST) {
+            self.route
+                .exec_upstream_request_filter(session, upstream_request, ctx)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Run global-rule plugins then route/service plugins for `response_filter`.
@@ -681,12 +872,20 @@ impl CompiledPluginPipeline {
         upstream_response: &mut ResponseHeader,
         ctx: &mut ProxyContext,
     ) -> Result<()> {
-        self.global
-            .response_filter(session, upstream_response, ctx)
-            .await?;
-        self.route
-            .response_filter(session, upstream_response, ctx)
-            .await
+        if !self.has_phase(PluginPhases::RESPONSE) {
+            return Ok(());
+        }
+        if self.global.has_phase(PluginPhases::RESPONSE) {
+            self.global
+                .exec_response_filter(session, upstream_response, ctx)
+                .await?;
+        }
+        if self.route.has_phase(PluginPhases::RESPONSE) {
+            self.route
+                .exec_response_filter(session, upstream_response, ctx)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Run global-rule plugins then route/service plugins for `response_body_filter`.
@@ -697,10 +896,18 @@ impl CompiledPluginPipeline {
         end_of_stream: bool,
         ctx: &mut ProxyContext,
     ) -> Result<()> {
-        self.global
-            .response_body_filter(session, body, end_of_stream, ctx)?;
-        self.route
-            .response_body_filter(session, body, end_of_stream, ctx)
+        if !self.has_phase(PluginPhases::RESPONSE_BODY) {
+            return Ok(());
+        }
+        if self.global.has_phase(PluginPhases::RESPONSE_BODY) {
+            self.global
+                .exec_response_body_filter(session, body, end_of_stream, ctx)?;
+        }
+        if self.route.has_phase(PluginPhases::RESPONSE_BODY) {
+            self.route
+                .exec_response_body_filter(session, body, end_of_stream, ctx)?;
+        }
+        Ok(())
     }
 
     /// Run global-rule plugins then route/service plugins for
@@ -712,8 +919,16 @@ impl CompiledPluginPipeline {
         peer: &mut HttpPeer,
         ctx: &mut ProxyContext,
     ) -> Result<()> {
-        self.global.upstream_peer_filter(session, peer, ctx)?;
-        self.route.upstream_peer_filter(session, peer, ctx)
+        if !self.has_phase(PluginPhases::UPSTREAM_PEER) {
+            return Ok(());
+        }
+        if self.global.has_phase(PluginPhases::UPSTREAM_PEER) {
+            self.global.exec_upstream_peer_filter(session, peer, ctx)?;
+        }
+        if self.route.has_phase(PluginPhases::UPSTREAM_PEER) {
+            self.route.exec_upstream_peer_filter(session, peer, ctx)?;
+        }
+        Ok(())
     }
 
     /// Run global-rule plugins then route/service plugins for `request_body_filter`.
@@ -724,18 +939,33 @@ impl CompiledPluginPipeline {
         end_of_stream: bool,
         ctx: &mut ProxyContext,
     ) -> Result<()> {
-        self.global
-            .request_body_filter(session, body, end_of_stream, ctx)
-            .await?;
-        self.route
-            .request_body_filter(session, body, end_of_stream, ctx)
-            .await
+        if !self.has_phase(PluginPhases::REQUEST_BODY) {
+            return Ok(());
+        }
+        if self.global.has_phase(PluginPhases::REQUEST_BODY) {
+            self.global
+                .exec_request_body_filter(session, body, end_of_stream, ctx)
+                .await?;
+        }
+        if self.route.has_phase(PluginPhases::REQUEST_BODY) {
+            self.route
+                .exec_request_body_filter(session, body, end_of_stream, ctx)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Run global-rule plugins then route/service plugins for `logging`.
     pub async fn logging(&self, session: &mut Session, e: Option<&Error>, ctx: &mut ProxyContext) {
-        self.global.logging(session, e, ctx).await;
-        self.route.logging(session, e, ctx).await;
+        if !self.has_phase(PluginPhases::LOGGING) {
+            return;
+        }
+        if self.global.has_phase(PluginPhases::LOGGING) {
+            self.global.exec_logging(session, e, ctx).await;
+        }
+        if self.route.has_phase(PluginPhases::LOGGING) {
+            self.route.exec_logging(session, e, ctx).await;
+        }
     }
 }
 

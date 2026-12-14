@@ -13,7 +13,8 @@ use futures::executor::block_on;
 use pingora_error::Result;
 use pingora_proxy::Session;
 use pingsix::core::{
-    FilterVerdict, PluginEntry, PluginPhases, ProxyContext, ProxyPlugin, ProxyPluginExecutor,
+    CompiledPluginPipeline, FilterVerdict, PluginEntry, PluginPhases, ProxyContext, ProxyPlugin,
+    ProxyPluginExecutor,
 };
 use pingsix::utils::testing::noop_session;
 
@@ -128,11 +129,59 @@ fn bench_hot_request_phase(c: &mut Criterion, plugin_count: usize) {
     group.finish();
 }
 
+/// Zero-plugin pipeline: measures the cost of dispatching into a phase with
+/// no layers at all (the common case for routes without request plugins),
+/// exercising `CompiledPluginPipeline`'s `active_phases` / non-boxing fast path.
+fn bench_empty_executor(c: &mut Criterion) {
+    let empty = CompiledPluginPipeline::default();
+    c.bench_function("plugin_pipeline/empty_executor/request_filter", |b| {
+        b.iter_batched(
+            benchmark_session,
+            |mut session| {
+                let mut ctx = ProxyContext::default();
+                black_box(block_on(empty.request_filter(&mut session, &mut ctx)).unwrap())
+            },
+            BatchSize::SmallInput,
+        )
+    });
+}
+
+/// Plugins whose declared phases exclude the request phase (e.g. logging-only
+/// plugins): the pipeline's `active_phases` bitmask must skip them without
+/// boxing a future or invoking any hook.
+fn bench_skipped_phase(c: &mut Criterion) {
+    let plugins: Vec<PluginEntry> = (0..8)
+        .map(|index| {
+            PluginEntry::new(
+                Arc::new(HotPhasePlugin {
+                    name: "prometheus",
+                    priority: 10_000 - index,
+                }),
+                PluginPhases::LOGGING,
+            )
+        })
+        .collect();
+    let route = Arc::new(ProxyPluginExecutor::new(plugins));
+    let pipeline = CompiledPluginPipeline::new(ProxyPluginExecutor::default_shared(), route);
+    c.bench_function("plugin_pipeline/skipped_phase/request_filter", |b| {
+        b.iter_batched(
+            benchmark_session,
+            |mut session| {
+                let mut ctx = ProxyContext::default();
+                black_box(block_on(pipeline.request_filter(&mut session, &mut ctx)).unwrap())
+            },
+            BatchSize::SmallInput,
+        )
+    });
+}
+
 fn plugin_pipeline(c: &mut Criterion) {
     // Three and eight configured request-phase plugins represent common small
     // and moderately composed route pipelines.
     bench_hot_request_phase(c, 3);
     bench_hot_request_phase(c, 8);
+    bench_empty_executor(c);
+    bench_skipped_phase(c);
 }
 
 criterion_group!(benches, plugin_pipeline);

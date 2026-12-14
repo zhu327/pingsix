@@ -1,7 +1,10 @@
 use std::{
     borrow::Cow,
     collections::{BTreeSet, HashSet},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -61,16 +64,52 @@ pub struct ProxyUpstream {
     /// Passive health-check counters keyed by collision-free backend identity
     /// (APISIX `checks.passive`).
     passive: Option<Arc<PassiveHealthState>>,
-    /// Effective `pingsix.defaults.upstream_timeout` captured at build time, so
-    /// peer timeouts honor the owning gateway instance's defaults.
-    default_timeout: Option<config::Timeout>,
+    /// Upstream peer timeouts resolved once at build time (explicit upstream
+    /// timeout > gateway default > built-in), plus the keepalive idle
+    /// timeout. Caching the `Duration`s keeps `set_timeout` on the request
+    /// path to three plain stores with no `Timeout` clones or re-resolution.
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    send_timeout: Duration,
+    idle_timeout: Option<Duration>,
 }
 
 /// Per-upstream passive health-check state: real-traffic failure counters per
 /// backend with independent thresholds for HTTP failures, TCP failures, and
 /// timeouts (APISIX `resty.healthcheck` semantics).
+/// Fixed bitset over HTTP status codes (0..1024) so per-response membership
+/// tests are O(1) instead of a `Vec` scan. Codes outside the range (never
+/// valid HTTP statuses in a validated config) simply miss.
+#[derive(Clone)]
+struct StatusCodeSet([u64; 16]);
+
+impl StatusCodeSet {
+    fn from_statuses(statuses: &[u32]) -> Self {
+        let mut bits = [0u64; 16];
+        for &status in statuses {
+            let idx = status as usize;
+            if idx < 1024 {
+                bits[idx / 64] |= 1u64 << (idx % 64);
+            }
+        }
+        Self(bits)
+    }
+
+    fn contains(&self, status: u16) -> bool {
+        let idx = status as usize;
+        idx < 1024 && (self.0[idx / 64] & (1u64 << (idx % 64))) != 0
+    }
+}
+
 struct PassiveHealthState {
     config: config::PassiveCheck,
+    /// Precompiled status membership bitsets (from `config` at build time).
+    unhealthy_set: StatusCodeSet,
+    healthy_set: StatusCodeSet,
+    /// Observation counter throttling `prune_stale` (see `observe_passive`
+    /// on `ProxyUpstream`): the live-backend snapshot that pruning needs is
+    /// too expensive to take on every response.
+    observe_count: AtomicU64,
     /// Keyed by stable backend id (`selection::backend_id`) instead of the
     /// backend address string, so observe/select paths never allocate a
     /// `String` per lookup. A sharded map keeps per-key state off a single
@@ -113,18 +152,47 @@ struct PassiveCounters {
 }
 
 impl PassiveHealthState {
+    fn new(config: config::PassiveCheck) -> Self {
+        Self {
+            unhealthy_set: StatusCodeSet::from_statuses(&config.unhealthy.http_statuses),
+            healthy_set: StatusCodeSet::from_statuses(&config.healthy.http_statuses),
+            config,
+            counters: DashMap::new(),
+            observe_count: AtomicU64::new(0),
+        }
+    }
+
     fn observe(&self, backend: &Backend, outcome: PassiveOutcome) {
         self.observe_at(backend, outcome, Instant::now());
     }
 
     fn observe_at(&self, backend: &Backend, outcome: PassiveOutcome, now: Instant) {
-        let mut node = self
-            .counters
-            .entry(selection::backend_id(backend))
-            .or_default();
+        let backend_id = selection::backend_id(backend);
+        // Healthy fast path: a healthy status on a node that is not tripped,
+        // has no recorded failures, and holds no probe lease changes no
+        // state — skip the DashMap write lock (and entry creation) entirely.
+        // Statuses in neither set still fall through so they free a probe
+        // lease exactly as before.
+        if let PassiveOutcome::Http(status) = outcome {
+            if self.healthy_set.contains(status) && !self.unhealthy_set.contains(status) {
+                match self.counters.get(&backend_id) {
+                    None => return,
+                    Some(node)
+                        if !node.tripped
+                            && node.http_failures == 0
+                            && node.tcp_failures == 0
+                            && node.timeouts == 0
+                            && node.probe_lease.is_none() =>
+                    {
+                        return;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        let mut node = self.counters.entry(backend_id).or_default();
 
         let unhealthy = &self.config.unhealthy;
-        let healthy_statuses = &self.config.healthy.http_statuses;
 
         match outcome {
             PassiveOutcome::TcpFailure => {
@@ -154,7 +222,7 @@ impl PassiveHealthState {
                 }
             }
             PassiveOutcome::Http(status) => {
-                if unhealthy.http_statuses.contains(&(status as u32)) {
+                if self.unhealthy_set.contains(status) {
                     node.http_failures += 1;
                     node.tcp_failures = 0;
                     node.timeouts = 0;
@@ -167,7 +235,7 @@ impl PassiveHealthState {
                     if node.tripped {
                         node.next_probe_at = Some(now + PROBE_COOLDOWN);
                     }
-                } else if healthy_statuses.contains(&(status as u32)) {
+                } else if self.healthy_set.contains(status) {
                     node.http_failures = 0;
                     node.tcp_failures = 0;
                     node.timeouts = 0;
@@ -388,12 +456,7 @@ impl ProxyUpstream {
             .checks
             .as_ref()
             .and_then(|c| c.passive.clone())
-            .map(|config| {
-                Arc::new(PassiveHealthState {
-                    config,
-                    counters: DashMap::new(),
-                })
-            });
+            .map(|config| Arc::new(PassiveHealthState::new(config)));
 
         let lb = SelectionLB::from_prepared(
             upstream.clone(),
@@ -404,12 +467,24 @@ impl ProxyUpstream {
         )
         .map_err(|e| ProxyError::Configuration(format!("Failed to create load balancer: {e}")))?;
 
+        let resolved_timeout = config::resolve_upstream_timeout(
+            upstream.timeout.clone(),
+            defaults.upstream_timeout.clone(),
+        );
+        let idle_timeout = upstream
+            .keepalive_pool
+            .as_ref()
+            .map(|keepalive| Duration::from_millis(keepalive.idle_timeout_ms));
+
         Ok(ProxyUpstream {
             inner: upstream,
             lb,
             cache_origin_fingerprint,
             passive,
-            default_timeout: defaults.upstream_timeout.clone(),
+            connect_timeout: Duration::from_secs(resolved_timeout.connect),
+            read_timeout: Duration::from_secs(resolved_timeout.read),
+            send_timeout: Duration::from_secs(resolved_timeout.send),
+            idle_timeout,
         })
     }
 
@@ -420,6 +495,19 @@ impl ProxyUpstream {
     }
 
     fn select_with_passive(&self, key: &[u8]) -> Option<Backend> {
+        // Without passive checking the probe/cooldown machinery is inert:
+        // selection is exactly the ready-only pass plus the all-unready
+        // fallback, with no need to stamp `Instant::now()` per request.
+        if self.passive.is_none() {
+            let picked = with_lb!(&self.lb, |lb| {
+                lb.upstreams
+                    .select_with(key, MAX_LB_ITERATIONS, |_, ready| ready)
+            });
+            if picked.is_some() {
+                return picked;
+            }
+            return with_lb!(&self.lb, |lb| lb.select(key));
+        }
         self.select_with_passive_at(key, Instant::now())
     }
 
@@ -494,19 +582,11 @@ impl ProxyUpstream {
     /// documented at `HttpService::upstream_peer` in `service/http.rs`, which
     /// owns the chain.
     fn set_timeout(&self, p: &mut HttpPeer) {
-        let config::Timeout {
-            connect,
-            read,
-            send,
-        } = config::resolve_upstream_timeout(
-            self.inner.timeout.clone(),
-            self.default_timeout.clone(),
-        );
-        p.options.connection_timeout = Some(Duration::from_secs(connect));
-        p.options.read_timeout = Some(Duration::from_secs(read));
-        p.options.write_timeout = Some(Duration::from_secs(send));
-        if let Some(keepalive) = &self.inner.keepalive_pool {
-            p.options.idle_timeout = Some(Duration::from_millis(keepalive.idle_timeout_ms));
+        p.options.connection_timeout = Some(self.connect_timeout);
+        p.options.read_timeout = Some(self.read_timeout);
+        p.options.write_timeout = Some(self.send_timeout);
+        if let Some(idle_timeout) = self.idle_timeout {
+            p.options.idle_timeout = Some(idle_timeout);
         }
     }
 
@@ -565,8 +645,14 @@ impl UpstreamSelector for ProxyUpstream {
     fn observe_passive(&self, backend: &Backend, outcome: PassiveOutcome) {
         if let Some(passive) = &self.passive {
             passive.observe(backend, outcome);
-            let live = with_lb!(&self.lb, |lb| lb.upstreams.backends().get_backend());
-            passive.prune_stale(&live);
+            // Pruning needs a cloned live-backend snapshot, far too costly
+            // per response. Amortize: only every 1024th observation (and
+            // only when tracked entries exist) pays for the snapshot.
+            let observation = passive.observe_count.fetch_add(1, Ordering::Relaxed);
+            if observation % 1024 == 1023 && !passive.counters.is_empty() {
+                let live = with_lb!(&self.lb, |lb| lb.upstreams.backends().get_backend());
+                passive.prune_stale(&live);
+            }
         }
     }
 }
@@ -1312,21 +1398,18 @@ mod passive_tests {
         timeouts: u32,
         successes: u32,
     ) -> PassiveHealthState {
-        PassiveHealthState {
-            config: PassiveCheck {
-                healthy: PassiveHealthy {
-                    http_statuses: vec![200],
-                    successes,
-                },
-                unhealthy: PassiveUnhealthy {
-                    http_statuses: vec![500],
-                    tcp_failures,
-                    timeouts,
-                    http_failures,
-                },
+        PassiveHealthState::new(PassiveCheck {
+            healthy: PassiveHealthy {
+                http_statuses: vec![200],
+                successes,
             },
-            counters: DashMap::new(),
-        }
+            unhealthy: PassiveUnhealthy {
+                http_statuses: vec![500],
+                tcp_failures,
+                timeouts,
+                http_failures,
+            },
+        })
     }
 
     fn backend() -> Backend {
@@ -1604,5 +1687,35 @@ mod passive_tests {
         assert_eq!(state.counters.len(), 1);
         assert!(state.counters.contains_key(&selection::backend_id(&b1)));
         assert!(!state.counters.contains_key(&selection::backend_id(&b2)));
+    }
+
+    #[test]
+    fn healthy_fast_path_skips_entry_creation_but_resets_failures() {
+        let state = test_state(2, 2, 7, 1);
+        let b = backend();
+        // Unseen backend receiving healthy 200 creates no DashMap entry.
+        state.observe(&b, PassiveOutcome::Http(200));
+        assert!(state.counters.is_empty());
+
+        // After one failure (below threshold), healthy 200 must NOT take the
+        // fast path and must reset the recorded failure counter back to 0.
+        state.observe(&b, PassiveOutcome::Http(500));
+        assert_eq!(
+            state
+                .counters
+                .get(&selection::backend_id(&b))
+                .unwrap()
+                .http_failures,
+            1
+        );
+        state.observe(&b, PassiveOutcome::Http(200));
+        assert_eq!(
+            state
+                .counters
+                .get(&selection::backend_id(&b))
+                .unwrap()
+                .http_failures,
+            0
+        );
     }
 }

@@ -1,3 +1,11 @@
+//! Micro-benchmark of the underlying `matchit` router only.
+//!
+//! The real matching entry (`MatchEntry::match_host_uri_method`) is built
+//! through crate-private constructors (`MatchEntry::build` needs a compiled
+//! `ProxyRoute` graph), so it cannot be driven from this external bench
+//! crate without widening the public API; route-level behavior is covered by
+//! the integration suite instead.
+
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use matchit::Router;
 

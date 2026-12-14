@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use http::Uri;
 use pingora_error::Result;
 use pingora_http::RequestHeader;
@@ -23,7 +24,6 @@ pub fn create_proxy_rewrite_plugin(
     _defaults: &crate::config::EffectiveDefaults,
 ) -> ProxyResult<Arc<dyn ProxyPlugin>> {
     let config = PluginConfig::try_from(cfg)?;
-    validate_configured_header_entries(config.headers.as_ref())?;
 
     // Precompile regex patterns for regex_uri to improve performance
     let regex_uri = config.regex_uri.as_deref().unwrap_or(&[]);
@@ -40,10 +40,10 @@ pub fn create_proxy_rewrite_plugin(
         regex_patterns.push((re, template.clone()));
     }
 
-    Ok(Arc::new(PluginProxyRewrite {
+    Ok(Arc::new(PluginProxyRewrite::try_new(
         config,
         regex_patterns,
-    }))
+    )?))
 }
 
 /// `PLUGIN_META::validate` capability: parse the typed config and run its
@@ -107,41 +107,11 @@ impl<'de> Deserialize<'de> for HeaderValues {
     }
 }
 
-/// Dry-runs every configured header name/value at plugin build time so a
-/// malformed entry fails the config write once instead of erroring every
-/// proxied request on the route.
+/// Dry-runs every configured header name/value at validation time by delegating
+/// to the same compiler used during plugin construction.
 fn validate_configured_header_entries(headers: Option<&Headers>) -> ProxyResult<()> {
-    let Some(headers) = headers else {
-        return Ok(());
-    };
-    let check = |name: &str, value: Option<&str>| -> ProxyResult<()> {
-        http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
-            ProxyError::validation_error(format!("proxy-rewrite: invalid header name '{name}'"))
-        })?;
-        if let Some(value) = value {
-            http::HeaderValue::from_str(value).map_err(|_| {
-                ProxyError::validation_error(format!(
-                    "proxy-rewrite: invalid value for header '{name}'"
-                ))
-            })?;
-        }
-        Ok(())
-    };
-    for entry in headers.add.iter().chain(headers.set.iter()) {
-        match &entry.value {
-            HeaderValues::One(value) => check(&entry.name, Some(value))?,
-            HeaderValues::Many(values) => {
-                check(&entry.name, None)?;
-                for value in values {
-                    check(&entry.name, Some(value))?;
-                }
-            }
-        }
-    }
-    for name in &headers.remove {
-        http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
-            ProxyError::validation_error(format!("proxy-rewrite: invalid header name '{name}'"))
-        })?;
+    if let Some(headers) = headers {
+        CompiledHeaders::compile(headers)?;
     }
     Ok(())
 }
@@ -332,9 +302,94 @@ impl TryFrom<JsonValue> for PluginConfig {
     }
 }
 
+/// Headers validated and compiled once at construction:
+/// - `Bytes` (`IntoCaseHeaderName`) preserves the configured wire casing
+///   (unlike `http::HeaderName`, which `pingora-http` lowercases for custom
+///   headers) and clones in O(1) via refcount;
+/// - `HeaderValue` is pre-validated so `append_header` never re-parses or
+///   re-allocates values per request;
+/// - `HeaderName` on `set`/`remove` feeds `remove_header` directly.
+struct CompiledHeaders {
+    add: Vec<(Bytes, Vec<http::HeaderValue>)>,
+    set: Vec<(http::HeaderName, Bytes, Vec<http::HeaderValue>)>,
+    remove: Vec<http::HeaderName>,
+}
+
+impl CompiledHeaders {
+    fn compile(headers: &Headers) -> ProxyResult<Self> {
+        let parse_name = |name: &str| -> ProxyResult<http::HeaderName> {
+            http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+                ProxyError::validation_error(format!("proxy-rewrite: invalid header name '{name}'"))
+            })
+        };
+        let parse_values = |entry: &HeaderEntry| -> ProxyResult<Vec<http::HeaderValue>> {
+            let mut values = Vec::with_capacity(entry.values().len());
+            for value in entry.values() {
+                let parsed = http::HeaderValue::from_str(value).map_err(|_| {
+                    ProxyError::validation_error(format!(
+                        "proxy-rewrite: invalid value for header '{}'",
+                        entry.name
+                    ))
+                })?;
+                values.push(parsed);
+            }
+            Ok(values)
+        };
+
+        let mut add = Vec::with_capacity(headers.add.len());
+        for entry in &headers.add {
+            let _ = parse_name(&entry.name)?;
+            let values = parse_values(entry)?;
+            add.push((Bytes::from(entry.name.clone()), values));
+        }
+
+        let mut set = Vec::with_capacity(headers.set.len());
+        for entry in &headers.set {
+            let header_name = parse_name(&entry.name)?;
+            let values = parse_values(entry)?;
+            set.push((header_name, Bytes::from(entry.name.clone()), values));
+        }
+
+        let mut remove = Vec::with_capacity(headers.remove.len());
+        for name in &headers.remove {
+            remove.push(parse_name(name)?);
+        }
+
+        Ok(Self { add, set, remove })
+    }
+}
+
 pub struct PluginProxyRewrite {
     config: PluginConfig,
     regex_patterns: Vec<(Regex, String)>, // Precompiled regex and template pairs
+    compiled_method: Option<http::Method>,
+    compiled_uri: Option<Uri>,
+    compiled_headers: Option<CompiledHeaders>,
+}
+
+impl PluginProxyRewrite {
+    fn try_new(config: PluginConfig, regex_patterns: Vec<(Regex, String)>) -> ProxyResult<Self> {
+        let compiled_method = config
+            .method
+            .as_deref()
+            .and_then(|method| method.parse::<http::Method>().ok());
+        let compiled_uri = config
+            .uri
+            .as_deref()
+            .and_then(|uri| uri.parse::<Uri>().ok());
+        let compiled_headers = config
+            .headers
+            .as_ref()
+            .map(CompiledHeaders::compile)
+            .transpose()?;
+        Ok(Self {
+            config,
+            regex_patterns,
+            compiled_method,
+            compiled_uri,
+            compiled_headers,
+        })
+    }
 }
 
 #[async_trait]
@@ -358,7 +413,9 @@ impl ProxyPlugin for PluginProxyRewrite {
             }
         }
 
-        if let Some(ref method) = self.config.method {
+        if let Some(method) = &self.compiled_method {
+            upstream_request.set_method(method.clone());
+        } else if let Some(ref method) = self.config.method {
             upstream_request.set_method(
                 method
                     .as_bytes()
@@ -373,8 +430,8 @@ impl ProxyPlugin for PluginProxyRewrite {
                 .map_err(|e| ProxyError::Internal(format!("Invalid host: {e}")))?;
         }
 
-        if let Some(ref headers) = self.config.headers {
-            self.apply_headers(upstream_request, headers)?;
+        if self.config.headers.is_some() {
+            self.apply_headers(upstream_request)?;
         }
 
         Ok(())
@@ -389,7 +446,8 @@ impl PluginProxyRewrite {
         if let Some(ref path) = self.config.uri {
             let query = path_and_query.and_then(|pq| pq.query()).unwrap_or("");
             return if query.is_empty() {
-                path.parse().ok()
+                // Static target: reuse the construction-time parse.
+                self.compiled_uri.clone().or_else(|| path.parse().ok())
             } else {
                 format!("{path}?{query}").parse().ok()
             };
@@ -410,27 +468,28 @@ impl PluginProxyRewrite {
         None
     }
 
-    fn apply_headers(&self, upstream_request: &mut RequestHeader, headers: &Headers) -> Result<()> {
+    fn apply_headers(&self, upstream_request: &mut RequestHeader) -> Result<()> {
         // APISIX applies add, then set, then remove.
-        for entry in &headers.add {
-            for value in entry.values() {
-                upstream_request.append_header(entry.name.clone(), value)?;
+        let Some(compiled) = &self.compiled_headers else {
+            return Ok(());
+        };
+        for (name, values) in &compiled.add {
+            for value in values {
+                upstream_request.append_header(name.clone(), value.clone())?;
             }
         }
-
-        for entry in &headers.set {
-            // `set` replaces the header with every configured value, so clear
-            // the name once and append all values (APISIX array semantics).
-            upstream_request.remove_header(&entry.name);
-            for value in entry.values() {
-                upstream_request.append_header(entry.name.clone(), value)?;
+        for (header_name, case_name, values) in &compiled.set {
+            // `set` replaces the header with every configured value, so
+            // clear the name once and append all values (APISIX array
+            // semantics).
+            upstream_request.remove_header(header_name);
+            for value in values {
+                upstream_request.append_header(case_name.clone(), value.clone())?;
             }
         }
-
-        for name in &headers.remove {
+        for name in &compiled.remove {
             upstream_request.remove_header(name);
         }
-
         Ok(())
     }
 }
@@ -467,12 +526,10 @@ mod tests {
 
         let mut upstream =
             RequestHeader::build("GET", b"/", Some(1)).expect("request header builds");
-        PluginProxyRewrite {
-            config,
-            regex_patterns: Vec::new(),
-        }
-        .apply_headers(&mut upstream, &headers)
-        .expect("headers apply");
+        PluginProxyRewrite::try_new(config, Vec::new())
+            .expect("valid rewrite")
+            .apply_headers(&mut upstream)
+            .expect("headers apply");
 
         assert_eq!(
             upstream.headers.get("x-string").unwrap().to_str().unwrap(),
@@ -505,18 +562,16 @@ mod tests {
         }))
         .expect("structured headers should parse");
 
-        let headers = config.headers.clone().expect("headers parsed");
+        assert!(config.headers.is_some());
         let mut upstream = RequestHeader::build("GET", b"/", Some(2)).expect("request builds");
         upstream
             .insert_header("X-Remove", "drop-me")
             .expect("insert");
 
-        PluginProxyRewrite {
-            config,
-            regex_patterns: Vec::new(),
-        }
-        .apply_headers(&mut upstream, &headers)
-        .expect("headers apply");
+        PluginProxyRewrite::try_new(config, Vec::new())
+            .expect("valid rewrite")
+            .apply_headers(&mut upstream)
+            .expect("headers apply");
 
         // `set` replaces the header with every configured value.
         let set_values: Vec<String> = upstream
@@ -548,18 +603,16 @@ mod tests {
         }))
         .expect("APISIX structured header maps should parse");
 
-        let headers = config.headers.clone().expect("headers parsed");
+        assert!(config.headers.is_some());
         let mut upstream = RequestHeader::build("GET", b"/", Some(2)).expect("request builds");
         upstream
             .insert_header("X-Remove", "drop-me")
             .expect("insert");
 
-        PluginProxyRewrite {
-            config,
-            regex_patterns: Vec::new(),
-        }
-        .apply_headers(&mut upstream, &headers)
-        .expect("headers apply");
+        PluginProxyRewrite::try_new(config, Vec::new())
+            .expect("valid rewrite")
+            .apply_headers(&mut upstream)
+            .expect("headers apply");
 
         // `set` replaces the header with every configured value.
         let set_values: Vec<String> = upstream
@@ -591,19 +644,47 @@ mod tests {
         }))
         .expect("structured headers parse");
 
-        let headers = config.headers.clone().expect("headers parsed");
+        assert!(config.headers.is_some());
         let mut upstream = RequestHeader::build("GET", b"/", Some(1)).expect("request builds");
         upstream.insert_header("X-Mix", "original").expect("insert");
 
-        PluginProxyRewrite {
-            config,
-            regex_patterns: Vec::new(),
-        }
-        .apply_headers(&mut upstream, &headers)
-        .expect("headers apply");
+        PluginProxyRewrite::try_new(config, Vec::new())
+            .expect("valid rewrite")
+            .apply_headers(&mut upstream)
+            .expect("headers apply");
 
         // add appends, set replaces with its values, remove deletes last.
         assert!(upstream.headers.get("x-mix").is_none());
+    }
+
+    #[test]
+    fn compiled_headers_preserve_configured_wire_casing() {
+        let config = PluginConfig::try_from(serde_json::json!({
+            "headers": {
+                "add": { "X-Custom-Add": "a" },
+                "set": { "X-API-Key": "secret" }
+            }
+        }))
+        .expect("structured headers parse");
+
+        let mut upstream = RequestHeader::build("GET", b"/", Some(2)).expect("request builds");
+        PluginProxyRewrite::try_new(config, Vec::new())
+            .expect("valid rewrite")
+            .apply_headers(&mut upstream)
+            .expect("headers apply");
+
+        let wire_names: Vec<String> = upstream
+            .case_header_iter()
+            .map(|(name, _)| String::from_utf8_lossy(name.as_slice()).into_owned())
+            .collect();
+        assert!(
+            wire_names.iter().any(|name| name == "X-Custom-Add"),
+            "expected preserved casing for X-Custom-Add, got {wire_names:?}"
+        );
+        assert!(
+            wire_names.iter().any(|name| name == "X-API-Key"),
+            "expected preserved casing for X-API-Key, got {wire_names:?}"
+        );
     }
 
     #[test]

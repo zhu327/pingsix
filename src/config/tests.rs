@@ -807,16 +807,40 @@ fn route_transform_secrets_walks_plugins_and_inline_upstream() {
         "{err}"
     );
 
-    // Unknown resource types are a no-op pass-through.
+    // Unknown resource types fail closed for encrypt/decrypt so a future
+    // resource kind cannot store secrets as plaintext by omission, while
+    // redaction (no crypto) stays a pass-through no-op.
     let mut other = serde_json::json!({ "foo": "bar" });
+    for op in [SecretOp::Encrypt, SecretOp::Decrypt] {
+        let err =
+            transform_resource_secrets(&KeyringService::disabled(), "unknown", &mut other, op)
+                .unwrap_err();
+        assert!(err.to_string().contains("Unknown resource type"), "{err}");
+    }
     transform_resource_secrets(
         &KeyringService::disabled(),
         "unknown",
         &mut other,
-        SecretOp::Decrypt,
+        SecretOp::Redact,
     )
     .unwrap();
     assert_eq!(other["foo"], "bar");
+}
+
+#[test]
+fn transform_resource_secrets_covers_every_resource_kind() {
+    // Every `ResourceKind::as_str()` segment must dispatch to a transform
+    // arm; forgetting one fails here instead of silently skipping secrets.
+    for resource_type in ["ssls", "upstreams", "routes", "services", "global_rules"] {
+        let mut value = serde_json::json!({});
+        transform_resource_secrets(
+            &KeyringService::disabled(),
+            resource_type,
+            &mut value,
+            SecretOp::Decrypt,
+        )
+        .unwrap_or_else(|e| panic!("resource type {resource_type} must be covered: {e}"));
+    }
 }
 
 #[test]
@@ -1015,20 +1039,24 @@ fn resolve_upstream_timeout_uses_built_in_when_both_absent() {
 
 #[test]
 fn log_rotation_defaults_internal_and_accepts_explicit_modes() {
-    let internal: Log = serde_yml::from_str("path: /tmp/pingsix.log").unwrap();
+    let internal: Log = noyalib::compat::serde_yaml::from_str("path: /tmp/pingsix.log").unwrap();
     assert_eq!(internal.rotation, LogRotation::Internal);
-    let external: Log = serde_yml::from_str("path: /tmp/pingsix.log\nrotation: external").unwrap();
+    let external: Log =
+        noyalib::compat::serde_yaml::from_str("path: /tmp/pingsix.log\nrotation: external")
+            .unwrap();
     assert_eq!(external.rotation, LogRotation::External);
-    let disabled: Log = serde_yml::from_str("path: /tmp/pingsix.log\nrotation: disabled").unwrap();
+    let disabled: Log =
+        noyalib::compat::serde_yaml::from_str("path: /tmp/pingsix.log\nrotation: disabled")
+            .unwrap();
     assert_eq!(disabled.rotation, LogRotation::Disabled);
 }
 
 #[test]
 fn status_defaults_to_fail_closed_and_protects_remote_diagnostics() {
-    let status: Status = serde_yml::from_str("address: 127.0.0.1:9000").unwrap();
+    let status: Status = noyalib::compat::serde_yaml::from_str("address: 127.0.0.1:9000").unwrap();
     assert!(status.fail_readiness_when_stale);
     assert!(status.diagnostics_enabled());
-    let remote: Status = serde_yml::from_str("address: 0.0.0.0:9000").unwrap();
+    let remote: Status = noyalib::compat::serde_yaml::from_str("address: 0.0.0.0:9000").unwrap();
     assert!(!remote.diagnostics_enabled());
 }
 
@@ -1362,8 +1390,8 @@ nodes:
     port: 1980
     weight: 1
 "#;
-    let from_map: Upstream = serde_yml::from_str(map_yaml).unwrap();
-    let from_list: Upstream = serde_yml::from_str(list_yaml).unwrap();
+    let from_map: Upstream = noyalib::compat::serde_yaml::from_str(map_yaml).unwrap();
+    let from_list: Upstream = noyalib::compat::serde_yaml::from_str(list_yaml).unwrap();
     assert!(from_map.nodes.contains_addr("127.0.0.1:1980"));
     assert!(from_list.nodes.contains_addr("127.0.0.1:1980"));
     assert!(from_map.validate().is_ok());
@@ -1383,14 +1411,14 @@ nodes:
     weight: 1
 "#;
     assert!(
-        serde_yml::from_str::<Upstream>(mixed_yaml).is_err(),
+        noyalib::compat::serde_yaml::from_str::<Upstream>(mixed_yaml).is_err(),
         "mixed map/list under nodes must not parse"
     );
 }
 
 fn upstream_with_nodes(nodes: &str, scheme: &str) -> Upstream {
     let yaml = format!("id: u1\nscheme: {scheme}\nnodes:\n{nodes}");
-    serde_yml::from_str(&yaml).expect("valid upstream yaml")
+    noyalib::compat::serde_yaml::from_str(&yaml).expect("valid upstream yaml")
 }
 
 #[test]
@@ -1478,7 +1506,8 @@ fn upstream_rejects_explicit_zero_port_in_list_form() {
     // An explicit `port: 0` must be a parse error (like `"host:0"` in the
     // map form), never a silent remap to the scheme default.
     let yaml = "id: u1\nscheme: http\nnodes:\n  - host: example.com\n    port: 0\n";
-    let err = serde_yml::from_str::<Upstream>(yaml).expect_err("explicit port 0 must not parse");
+    let err = noyalib::compat::serde_yaml::from_str::<Upstream>(yaml)
+        .expect_err("explicit port 0 must not parse");
     assert!(
         err.to_string().contains("1..=65535"),
         "parse error must explain the port rule: {err}"

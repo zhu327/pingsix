@@ -91,7 +91,9 @@ pub(crate) fn transform_request(
     // validates the client body at read time; options cannot repair it).
     validate_messages_shape(&body)?;
 
-    if let Some(options) = options.filter(|options| options.is_object()) {
+    let merged_options = options.filter(|options| options.is_object());
+    let has_options = merged_options.is_some();
+    if let Some(options) = merged_options {
         deep_merge(&mut body, options);
     }
 
@@ -99,15 +101,24 @@ pub(crate) fn transform_request(
         apply_max_tokens(&mut body, max_tokens, provider);
     }
 
-    // Re-validate after the merge: options are operator-controlled, but the
-    // final body must still be a structurally valid chat request, and
-    // well-known scalar fields must keep their wire types. Failing here
-    // returns a local 400 instead of a round-tripped provider rejection.
-    validate_messages_shape(&body)?;
+    // Re-validate the chat shape only when operator options were merged:
+    // without a merge the body is exactly the shape validated above (the
+    // max_tokens mapping cannot affect `messages`). Field wire types are
+    // always re-checked. Failing here returns a local 400 instead of a
+    // round-tripped provider rejection.
+    if has_options {
+        validate_messages_shape(&body)?;
+    }
     validate_field_types(&body)?;
 
     if provider == Provider::Anthropic {
-        let converted = convert_to_anthropic(&body)?;
+        // `body` was validated to be an object above; move the map instead
+        // of borrowing it so field extraction can consume values.
+        let object = match body {
+            JsonValue::Object(map) => map,
+            _ => unreachable!("body validated as object above"),
+        };
+        let converted = convert_to_anthropic(object)?;
         validate_anthropic_requirements(&converted)?;
         body = JsonValue::Object(converted);
     }
@@ -279,13 +290,15 @@ fn apply_max_tokens(body: &mut JsonValue, max_tokens: u64, provider: Provider) {
 ///   (`stream`, `temperature`, `top_p`, `top_k`); `stop` becomes
 ///   `stop_sequences`. Other OpenAI-only fields (`tools`, `n`,
 ///   `response_format`, …) are dropped — Anthropic rejects unknown fields.
-fn convert_to_anthropic(body: &JsonValue) -> Result<Map<String, JsonValue>, TransformError> {
+fn convert_to_anthropic(
+    mut body: Map<String, JsonValue>,
+) -> Result<Map<String, JsonValue>, TransformError> {
     let mut out = Map::new();
 
     let mut system_parts: Vec<String> = Vec::new();
     let mut messages: Vec<JsonValue> = Vec::new();
-    if let Some(array) = body.get("messages").and_then(JsonValue::as_array) {
-        for (index, message) in array.iter().enumerate() {
+    if let Some(JsonValue::Array(array)) = body.remove("messages") {
+        for (index, message) in array.into_iter().enumerate() {
             let role = message.get("role").and_then(JsonValue::as_str);
             let content = message.get("content").and_then(JsonValue::as_str);
             match (role, content) {
@@ -315,8 +328,8 @@ fn convert_to_anthropic(body: &JsonValue) -> Result<Map<String, JsonValue>, Tran
         }
     }
 
-    if let Some(model) = body.get("model").filter(|value| !value.is_null()) {
-        out.insert("model".to_string(), model.clone());
+    if let Some(model) = body.remove("model").filter(|value| !value.is_null()) {
+        out.insert("model".to_string(), model);
     }
     if !system_parts.is_empty() {
         out.insert(
@@ -327,24 +340,25 @@ fn convert_to_anthropic(body: &JsonValue) -> Result<Map<String, JsonValue>, Tran
     out.insert("messages".to_string(), JsonValue::Array(messages));
 
     // Anthropic requires `max_tokens`; fall back from the OpenAI spelling.
+    // Fields are moved out of the owned body map instead of cloned.
     let max_tokens = body
-        .get("max_tokens")
+        .remove("max_tokens")
         .filter(|value| !value.is_null())
         .or_else(|| {
-            body.get("max_completion_tokens")
+            body.remove("max_completion_tokens")
                 .filter(|value| !value.is_null())
         });
     if let Some(max_tokens) = max_tokens {
-        out.insert("max_tokens".to_string(), max_tokens.clone());
+        out.insert("max_tokens".to_string(), max_tokens);
     }
 
     for field in ["stream", "temperature", "top_p", "top_k"] {
-        if let Some(value) = body.get(field).filter(|value| !value.is_null()) {
-            out.insert(field.to_string(), value.clone());
+        if let Some(value) = body.remove(field).filter(|value| !value.is_null()) {
+            out.insert(field.to_string(), value);
         }
     }
-    if let Some(stop) = body.get("stop").filter(|value| !value.is_null()) {
-        out.insert("stop_sequences".to_string(), stop.clone());
+    if let Some(stop) = body.remove("stop").filter(|value| !value.is_null()) {
+        out.insert("stop_sequences".to_string(), stop);
     }
 
     Ok(out)

@@ -2,12 +2,7 @@
 
 use std::borrow::Cow;
 
-use once_cell::sync::Lazy;
 use regex::Regex;
-
-/// Precompiled placeholder pattern for regex URI templates (e.g., "$1", "$10").
-static TEMPLATE_PLACEHOLDER_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"\$(\d+)").expect("Invalid template placeholder regex"));
 
 /// Applies regex-based URI rewriting using precompiled patterns.
 ///
@@ -30,26 +25,43 @@ pub fn apply_regex_uri_template<'a>(
 ) -> Cow<'a, str> {
     for (re, redirect_template) in regex_patterns {
         if let Some(captures) = re.captures(uri) {
-            // Build new URI by substituting capture groups into template.
-            // Use regex replacement to avoid "$10" being treated as "$1" + "0".
-            let redirect_uri =
-                TEMPLATE_PLACEHOLDER_RE.replace_all(redirect_template, |caps: &regex::Captures| {
-                    let idx = caps
-                        .get(1)
-                        .and_then(|m| m.as_str().parse::<usize>().ok())
-                        .unwrap_or(0);
-                    if idx == 0 {
-                        // Preserve "$0" or malformed placeholders verbatim
-                        caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
-                    } else {
-                        captures
-                            .get(idx)
-                            .map(|m| m.as_str())
-                            .unwrap_or("")
-                            .to_string()
-                    }
-                });
-            return Cow::Owned(redirect_uri.into_owned());
+            // Substitute `$n` placeholders by scanning the template bytes
+            // directly: the placeholder grammar (`$` + digits) is trivial,
+            // and this avoids running a second regex (plus a `String` per
+            // capture) over the template on every matched request. `$10`
+            // still parses as group 10 because the full digit run is read.
+            let bytes = redirect_template.as_bytes();
+            let mut out = String::with_capacity(redirect_template.len());
+            let mut lit_start = 0usize;
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i] != b'$' {
+                    i += 1;
+                    continue;
+                }
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j == i + 1 {
+                    // Lone `$`: literal, keep scanning after it.
+                    i += 1;
+                    continue;
+                }
+                out.push_str(&redirect_template[lit_start..i]);
+                let placeholder = &redirect_template[i..j];
+                let idx: usize = redirect_template[i + 1..j].parse().unwrap_or(0);
+                if idx == 0 {
+                    // Preserve "$0" verbatim (historical behavior).
+                    out.push_str(placeholder);
+                } else if let Some(m) = captures.get(idx) {
+                    out.push_str(m.as_str());
+                }
+                i = j;
+                lit_start = j;
+            }
+            out.push_str(&redirect_template[lit_start..]);
+            return Cow::Owned(out);
         }
     }
 

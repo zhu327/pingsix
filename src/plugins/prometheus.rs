@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -241,7 +241,7 @@ impl ProxyPlugin for PluginPrometheus {
         // configuration rather than the raw request Host, which is attacker
         // controllable. Collapse multi-host / wildcard routes to "*" and bound
         // the total number of distinct host labels via max_unique_hosts.
-        let host = route.as_ref().map_or(String::new(), |r| {
+        let host: Cow<'_, str> = route.as_ref().map_or(Cow::Borrowed(""), |r| {
             let hosts = r.labels().map_or(&[][..], |l| l.effective_hosts());
             self.limit_host_label(select_host_label(hosts))
         });
@@ -267,7 +267,14 @@ impl ProxyPlugin for PluginPrometheus {
 
         // Update Prometheus metrics with normalized path template
         STATUS
-            .with_label_values(&[code, route_label, &path_template, &host, service, node])
+            .with_label_values(&[
+                code,
+                route_label,
+                path_template.as_ref(),
+                host.as_ref(),
+                service,
+                node,
+            ])
             .inc();
 
         // Record request latency
@@ -318,49 +325,99 @@ fn prefer_label<'a>(prefer_name: bool, name: Option<&'a str>, id: &'a str) -> &'
 ///
 /// This derives the label from route configuration rather than the raw
 /// request Host header, which is attacker-controllable.
-fn select_host_label(hosts: &[String]) -> String {
+fn select_host_label(hosts: &[String]) -> &str {
     match hosts {
-        [] => String::new(),
-        [h] if h.starts_with('*') => "*".to_string(),
-        [h] => h.clone(),
-        _ => "*".to_string(),
+        [] => "",
+        [h] if h.starts_with('*') => "*",
+        [h] => h.as_str(),
+        _ => "*",
     }
+}
+
+/// Whether `s` contains a run of 32+ consecutive hex digits (the feature
+/// the hash-segment regex requires after a `/`).
+fn has_long_hex_run(s: &str) -> bool {
+    let mut run = 0usize;
+    for byte in s.bytes() {
+        if byte.is_ascii_hexdigit() {
+            run += 1;
+            if run >= 32 {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
 }
 
 impl PluginPrometheus {
     /// Normalize URI path to avoid high cardinality issues.
     /// Prefer the matched route template, which avoids request-time regex work and
     /// naturally groups dynamic path parameters into one metric series.
-    fn normalize_path_template(&self, session: &Session, ctx: &ProxyContext) -> String {
+    ///
+    /// Returns a borrowed view whenever the label already exists (the hot
+    /// case: route templates and previously seen paths), allocating only
+    /// for first-seen paths and length truncations.
+    fn normalize_path_template<'a>(
+        &self,
+        session: &'a Session,
+        ctx: &'a ProxyContext,
+    ) -> Cow<'a, str> {
         if let Some(template) = ctx
             .route
             .as_ref()
             .and_then(|route| route.labels())
             .and_then(|labels| labels.uri_template())
         {
-            return self.limit_path_label(template.to_string());
+            return self.limit_path_label(Cow::Borrowed(template));
         }
 
-        self.normalize_path(session.req_header().uri.path())
+        self.limit_path_label(self.normalize_path(session.req_header().uri.path()))
     }
 
     /// Apply basic path normalization to reduce metric cardinality.
-    fn normalize_path(&self, path: &str) -> String {
-        // Replace numeric IDs with placeholders using pre-compiled regex
-        let path = NUMERIC_ID_REGEX.replace_all(path, "/{id}");
-
-        // Replace UUIDs with placeholders using pre-compiled regex
-        let path = UUID_REGEX.replace_all(&path, "/{uuid}");
-
-        // Replace other common patterns using pre-compiled regex
-        let path = HASH_REGEX.replace_all(&path, "/{hash}");
+    ///
+    /// Borrows `path` whenever no regex rewrites it and the segment cap is not
+    /// exceeded, so plain fallback paths stay allocation-free when already seen.
+    fn normalize_path<'a>(&self, path: &'a str) -> Cow<'a, str> {
+        // Cheap feature guards let the common plain path skip all three
+        // regex passes: numeric IDs need a digit, UUIDs need a `-`, and
+        // hash segments need a 32+ hex run. Paths matching none of these
+        // cannot match any pattern, so results are unchanged.
+        let mut owned: Option<String> = None;
+        if path.bytes().any(|b| b.is_ascii_digit()) {
+            if let Cow::Owned(replaced) = NUMERIC_ID_REGEX.replace_all(path, "/{id}") {
+                owned = Some(replaced);
+            }
+        }
+        {
+            let view = owned.as_deref().unwrap_or(path);
+            if view.contains('-') {
+                if let Cow::Owned(replaced) = UUID_REGEX.replace_all(view, "/{uuid}") {
+                    owned = Some(replaced);
+                }
+            }
+        }
+        {
+            let view = owned.as_deref().unwrap_or(path);
+            if has_long_hex_run(view) {
+                if let Cow::Owned(replaced) = HASH_REGEX.replace_all(view, "/{hash}") {
+                    owned = Some(replaced);
+                }
+            }
+        }
+        let current: Cow<'a, str> = match owned {
+            Some(s) => Cow::Owned(s),
+            None => Cow::Borrowed(path),
+        };
 
         // Limit path segment count without collecting all path segments.
         // Matches the original `split('/').collect()` semantics: once the path
         // exceeds 8 segments, keep only the first 7 and append "/...".
         let mut segment_count = 0;
         let mut truncate_at = None;
-        for (index, byte) in path.bytes().enumerate() {
+        for (index, byte) in current.bytes().enumerate() {
             if byte == b'/' {
                 segment_count += 1;
                 if segment_count == 7 {
@@ -370,17 +427,16 @@ impl PluginPrometheus {
                 }
             }
         }
-        let path = match (segment_count >= 8, truncate_at) {
-            (true, Some(idx)) => format!("{}/...", &path[..idx]),
-            _ => path.into_owned(),
-        };
-
-        self.limit_path_label(path)
+        match (segment_count >= 8, truncate_at) {
+            (true, Some(idx)) => Cow::Owned(format!("{}/...", &current[..idx])),
+            _ => current,
+        }
     }
 
     /// Enforce label length and unique-path limits for both request paths and
-    /// route templates.
-    fn limit_path_label(&self, path: String) -> String {
+    /// route templates. Seen labels borrow; only truncations, first-seen
+    /// registrations, and the cardinality collapse allocate.
+    fn limit_path_label<'a>(&self, path: Cow<'a, str>) -> Cow<'a, str> {
         let normalized = if path.len() > self.config.max_label_length {
             let truncate_at = path
                 .char_indices()
@@ -388,20 +444,20 @@ impl PluginPrometheus {
                 .take_while(|&index| index <= self.config.max_label_length.saturating_sub(3))
                 .last()
                 .unwrap_or(0);
-            format!("{}...", &path[..truncate_at])
+            Cow::Owned(format!("{}...", &path[..truncate_at]))
         } else {
             path
         };
 
-        if self.seen_paths.contains_key(&normalized) {
+        if self.seen_paths.contains_key(normalized.as_ref()) {
             return normalized;
         }
 
         if self.seen_paths.len() >= self.config.max_unique_paths {
-            return "/...".to_string();
+            return Cow::Owned("/...".to_string());
         }
 
-        self.seen_paths.insert(normalized.clone(), ());
+        self.seen_paths.insert(normalized.to_string(), ());
         normalized
     }
 
@@ -410,15 +466,15 @@ impl PluginPrometheus {
     /// Empty and `"*"` labels pass through unchanged. A new concrete host is
     /// recorded up to `max_unique_hosts`; once that bound is reached, further
     /// hosts collapse to `"*"` to bound cardinality.
-    fn limit_host_label(&self, host: String) -> String {
-        if host.is_empty() || host == "*" || self.seen_hosts.contains_key(&host) {
-            return host;
+    fn limit_host_label<'a>(&self, host: &'a str) -> Cow<'a, str> {
+        if host.is_empty() || host == "*" || self.seen_hosts.contains_key(host) {
+            return Cow::Borrowed(host);
         }
         if self.seen_hosts.len() >= self.config.max_unique_hosts {
-            return "*".to_string();
+            return Cow::Owned("*".to_string());
         }
-        self.seen_hosts.insert(host.clone(), ());
-        host
+        self.seen_hosts.insert(host.to_string(), ());
+        Cow::Borrowed(host)
     }
 }
 
@@ -463,7 +519,7 @@ mod tests {
     fn route_templates_obey_label_length_limit() {
         let plugin = plugin(8, 10, 100);
         assert_eq!(
-            plugin.limit_path_label("/abcdefghij".to_string()),
+            plugin.limit_path_label(Cow::Borrowed("/abcdefghij")),
             "/abcd..."
         );
     }
@@ -471,8 +527,8 @@ mod tests {
     #[test]
     fn route_templates_obey_unique_path_limit() {
         let plugin = plugin(100, 1, 100);
-        assert_eq!(plugin.limit_path_label("/first".to_string()), "/first");
-        assert_eq!(plugin.limit_path_label("/second".to_string()), "/...");
+        assert_eq!(plugin.limit_path_label(Cow::Borrowed("/first")), "/first");
+        assert_eq!(plugin.limit_path_label(Cow::Borrowed("/second")), "/...");
     }
 
     #[test]
@@ -485,6 +541,19 @@ mod tests {
         );
         // 8 segments: under the limit, unchanged.
         assert_eq!(plugin.normalize_path("/a/b/c/d/e/f/g"), "/a/b/c/d/e/f/g");
+    }
+
+    #[test]
+    fn normalize_path_borrows_plain_and_hyphenated_paths_without_allocating() {
+        let plugin = plugin(100, 100, 100);
+        assert!(matches!(
+            plugin.normalize_path("/api/v1/users"),
+            Cow::Borrowed("/api/v1/users")
+        ));
+        assert!(matches!(
+            plugin.normalize_path("/api/user-profile/settings"),
+            Cow::Borrowed("/api/user-profile/settings")
+        ));
     }
 
     #[test]
@@ -511,9 +580,9 @@ mod tests {
     fn host_label_collapsed_when_exceeds_max() {
         let plugin = plugin(100, 100, 1);
         assert_eq!(
-            plugin.limit_host_label("api.example.com".to_string()),
+            plugin.limit_host_label("api.example.com"),
             "api.example.com"
         );
-        assert_eq!(plugin.limit_host_label("evil.com".to_string()), "*");
+        assert_eq!(plugin.limit_host_label("evil.com"), "*");
     }
 }

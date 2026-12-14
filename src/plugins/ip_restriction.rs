@@ -1,4 +1,4 @@
-use std::{net::IpAddr, sync::Arc};
+use std::{cmp::Ordering, net::IpAddr, sync::Arc};
 
 use async_trait::async_trait;
 use http::StatusCode;
@@ -97,9 +97,7 @@ pub fn create_ip_restriction_plugin(
     cfg: JsonValue,
     _defaults: &crate::config::EffectiveDefaults,
 ) -> ProxyResult<Arc<dyn ProxyPlugin>> {
-    Ok(Arc::new(PluginIPRestriction {
-        config: compile_config(cfg)?,
-    }))
+    Ok(Arc::new(PluginIPRestriction::new(compile_config(cfg)?)))
 }
 
 /// `PLUGIN_META::validate` capability: parse the typed config and run its
@@ -212,9 +210,103 @@ struct PluginConfig {
     forwarded_header_error_policy: ForwardedHeaderErrorPolicy,
 }
 
+/// CIDR membership set with an IPv4 interval index for large lists:
+/// IPv4 networks split into a sorted, merged `(first, last)` range table
+/// (binary search, O(log n)) once there are more than 32 of them; smaller
+/// lists and all IPv6 networks keep the linear scan, which wins at that
+/// size. Family-filtered storage also halves the scan for mixed lists.
+struct NetworkSet {
+    v4_networks: Vec<IpNetwork>,
+    v4_ranges: Option<Vec<(u32, u32)>>,
+    v6_networks: Vec<IpNetwork>,
+}
+
+fn v4_bounds(network: &IpNetwork) -> Option<(u32, u32)> {
+    match (network.network(), network.broadcast()) {
+        (IpAddr::V4(first), IpAddr::V4(last)) => Some((u32::from(first), u32::from(last))),
+        _ => None,
+    }
+}
+
+impl NetworkSet {
+    fn new(networks: &[IpNetwork]) -> Self {
+        let mut v4_networks = Vec::new();
+        let mut v6_networks = Vec::new();
+        for network in networks {
+            if v4_bounds(network).is_some() {
+                v4_networks.push(*network);
+            } else {
+                v6_networks.push(*network);
+            }
+        }
+        let v4_ranges = if v4_networks.len() > 32 {
+            let mut ranges: Vec<(u32, u32)> = v4_networks.iter().filter_map(v4_bounds).collect();
+            ranges.sort_unstable();
+            let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+            for (lo, hi) in ranges {
+                match merged.last_mut() {
+                    Some(last) if lo <= last.1.saturating_add(1) => {
+                        if hi > last.1 {
+                            last.1 = hi;
+                        }
+                    }
+                    _ => merged.push((lo, hi)),
+                }
+            }
+            v4_networks.clear();
+            Some(merged)
+        } else {
+            None
+        };
+        Self {
+            v4_networks,
+            v4_ranges,
+            v6_networks,
+        }
+    }
+
+    fn contains(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => {
+                if let Some(ranges) = &self.v4_ranges {
+                    let value = u32::from(v4);
+                    ranges
+                        .binary_search_by(|&(lo, hi)| {
+                            if value < lo {
+                                Ordering::Greater
+                            } else if value > hi {
+                                Ordering::Less
+                            } else {
+                                Ordering::Equal
+                            }
+                        })
+                        .is_ok()
+                } else {
+                    self.v4_networks.iter().any(|network| network.contains(ip))
+                }
+            }
+            IpAddr::V6(_) => self.v6_networks.iter().any(|network| network.contains(ip)),
+        }
+    }
+}
+
 /// IP Restriction Plugin implementation.
 pub struct PluginIPRestriction {
     config: PluginConfig,
+    whitelist_set: NetworkSet,
+    blacklist_set: NetworkSet,
+    trusted_set: NetworkSet,
+}
+
+impl PluginIPRestriction {
+    fn new(config: PluginConfig) -> Self {
+        Self {
+            whitelist_set: NetworkSet::new(&config.whitelist),
+            blacklist_set: NetworkSet::new(&config.blacklist),
+            trusted_set: NetworkSet::new(&config.trusted_proxies),
+            config,
+        }
+    }
 }
 
 #[async_trait]
@@ -240,23 +332,12 @@ impl ProxyPlugin for PluginIPRestriction {
         };
 
         // Check whitelist first
-        if !self.config.whitelist.is_empty()
-            && !self
-                .config
-                .whitelist
-                .iter()
-                .any(|network| network.contains(client_ip))
-        {
+        if !self.config.whitelist.is_empty() && !self.whitelist_set.contains(client_ip) {
             return Ok(FilterVerdict::Reject(self.rejection()));
         }
 
         // Check blacklist
-        if self
-            .config
-            .blacklist
-            .iter()
-            .any(|network| network.contains(client_ip))
-        {
+        if self.blacklist_set.contains(client_ip) {
             return Ok(FilterVerdict::Reject(self.rejection()));
         }
 
@@ -307,10 +388,7 @@ impl PluginIPRestriction {
 
     /// Check if an IP address is from a trusted proxy
     fn is_trusted_proxy(&self, ip: IpAddr) -> bool {
-        self.config
-            .trusted_proxies
-            .iter()
-            .any(|network| network.contains(ip))
+        self.trusted_set.contains(ip)
     }
 
     /// Extract the client IP by walking X-Forwarded-For from the nearest hop to the farthest.
@@ -527,7 +605,7 @@ mod tests {
             "use_forwarded_headers": true
         }))
         .unwrap();
-        let plugin = PluginIPRestriction { config };
+        let plugin = PluginIPRestriction::new(config);
 
         // Attacker sends a spoofed first X-Forwarded-For with a whitelisted IP;
         // the trusted proxy appends a second X-Forwarded-For with the real IP.
@@ -542,5 +620,36 @@ mod tests {
             Some("203.0.113.55".parse().unwrap()),
             "rightmost untrusted IP across all X-Forwarded-For headers must win"
         );
+    }
+
+    #[test]
+    fn network_set_ipv4_interval_index_merges_and_matches_boundaries() {
+        // >32 IPv4 networks triggers the sorted/merged interval table (`v4_ranges`).
+        let mut networks: Vec<IpNetwork> = (0..40)
+            .map(|i| format!("10.0.{i}.0/24").parse::<IpNetwork>().unwrap())
+            .collect();
+        // Overlapping and boundary entries + IPv6 alongside the IPv4 range table.
+        networks.push("10.0.10.128/25".parse().unwrap());
+        networks.push("0.0.0.0/32".parse().unwrap());
+        networks.push("255.255.255.255/32".parse().unwrap());
+        networks.push("2001:db8::/32".parse().unwrap());
+
+        let set = NetworkSet::new(&networks);
+        assert!(
+            set.v4_ranges.is_some(),
+            "more than 32 IPv4 entries must build the merged interval index"
+        );
+        // 10.0.0.0/24..=10.0.39.0/24 are contiguous and must collapse into one interval.
+        assert_eq!(set.v4_ranges.as_ref().unwrap().len(), 3);
+
+        assert!(set.contains("0.0.0.0".parse().unwrap()));
+        assert!(!set.contains("0.0.0.1".parse().unwrap()));
+        assert!(set.contains("10.0.0.0".parse().unwrap()));
+        assert!(set.contains("10.0.39.255".parse().unwrap()));
+        assert!(!set.contains("10.0.40.0".parse().unwrap()));
+        assert!(set.contains("255.255.255.255".parse().unwrap()));
+        assert!(!set.contains("255.255.255.254".parse().unwrap()));
+        assert!(set.contains("2001:db8::1".parse().unwrap()));
+        assert!(!set.contains("2001:db9::1".parse().unwrap()));
     }
 }

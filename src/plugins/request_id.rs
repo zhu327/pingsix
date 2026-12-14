@@ -55,7 +55,7 @@ pub fn create_request_id_plugin(
     _defaults: &crate::config::EffectiveDefaults,
 ) -> ProxyResult<Arc<dyn ProxyPlugin>> {
     let config = PluginConfig::try_from(cfg)?;
-    Ok(Arc::new(PluginRequestID { config }))
+    Ok(Arc::new(PluginRequestID::new(config)))
 }
 
 /// `PLUGIN_META::validate` capability: parse the typed config and run its
@@ -163,6 +163,27 @@ impl TryFrom<JsonValue> for PluginConfig {
 
 pub struct PluginRequestID {
     config: PluginConfig,
+    /// Range-ID alphabet collected once at construction (the config is
+    /// immutable afterwards); previously re-collected into a fresh
+    /// `Vec<char>` on every generated ID.
+    range_chars: Vec<char>,
+}
+
+impl PluginRequestID {
+    fn new(config: PluginConfig) -> Self {
+        let range_chars: Vec<char> = config
+            .range_id
+            .as_ref()
+            .map(|range_id| range_id.char_set.as_str())
+            .filter(|char_set| !char_set.is_empty())
+            .unwrap_or(DEFAULT_CHAR_SET)
+            .chars()
+            .collect();
+        Self {
+            config,
+            range_chars,
+        }
+    }
 }
 
 impl PluginRequestID {
@@ -182,18 +203,14 @@ impl PluginRequestID {
     /// Each character consumes one random byte masked with `& 63`; because the
     /// alphabet has exactly 64 entries this is unbiased (no modulo reduction).
     fn get_nanoid() -> String {
-        (0..NANOID_LENGTH)
-            .map(|_| {
-                let index = (rand::random::<u8>() & 63) as usize;
-                // The mask bounds `index` to the 64-entry alphabet, so `.get`
-                // can never fail; `unwrap_or` keeps this panic-free in
-                // production.
-                NANOID_ALPHABET
-                    .as_bytes()
-                    .get(index)
-                    .copied()
-                    .unwrap_or(b'_') as char
-            })
+        // One bulk fill instead of NANOID_LENGTH separate RNG draws. The
+        // `& 63` mask bounds each index to 0..64, matching the 64-byte
+        // `NANOID_ALPHABET` exactly.
+        let mut random = [0u8; NANOID_LENGTH];
+        rand::thread_rng().fill_bytes(&mut random);
+        random
+            .iter()
+            .map(|byte| (NANOID_ALPHABET.as_bytes()[(byte & 63) as usize]) as char)
             .collect()
     }
 
@@ -214,11 +231,7 @@ impl PluginRequestID {
 
     fn get_range_id(&self) -> String {
         let range_id = self.config.range_id.as_ref();
-        let char_set = range_id
-            .map(|range_id| range_id.char_set.as_str())
-            .filter(|char_set| !char_set.is_empty())
-            .unwrap_or(DEFAULT_CHAR_SET);
-        let chars: Vec<char> = char_set.chars().collect();
+        let chars = &self.range_chars;
 
         // If char_set is empty, fallback to UUID
         if chars.is_empty() {
@@ -357,7 +370,7 @@ mod tests {
     fn default_algorithm_is_uuid() {
         let config = PluginConfig::try_from(serde_json::json!({})).unwrap();
         assert_eq!(config.algorithm, ALGORITHM_UUID);
-        let plugin = PluginRequestID { config };
+        let plugin = PluginRequestID::new(config);
         assert!(Uuid::parse_str(&plugin.get_request_id()).is_ok());
     }
 
@@ -371,9 +384,7 @@ mod tests {
 
     #[test]
     fn uuidv7_generates_version_7_uuids() {
-        let plugin = PluginRequestID {
-            config: config_with_algorithm(ALGORITHM_UUID_V7),
-        };
+        let plugin = PluginRequestID::new(config_with_algorithm(ALGORITHM_UUID_V7));
         let id = plugin.get_request_id();
         assert_eq!(Uuid::parse_str(&id).unwrap().get_version_num(), 7);
     }
@@ -402,9 +413,7 @@ mod tests {
 
     #[test]
     fn ksuid_generation_is_valid_base62() {
-        let plugin = PluginRequestID {
-            config: config_with_algorithm(ALGORITHM_KSUID),
-        };
+        let plugin = PluginRequestID::new(config_with_algorithm(ALGORITHM_KSUID));
         let id = plugin.get_request_id();
         assert_eq!(id.len(), KSUID_ENCODED_LENGTH);
         assert!(id.chars().all(|c| KSUID_ALPHABET.contains(&(c as u8))));

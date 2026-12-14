@@ -603,12 +603,23 @@ fn new_plugins_carry_meta_phases_in_their_entries() {
 
     let validation = build_entry(
         "request-validation",
-        serde_json::json!({ "header_schema": {"type": "object"} }),
+        serde_json::json!({
+            "header_schema": {"type": "object"},
+            "body_schema": {"type": "object"}
+        }),
     );
     assert_eq!(
         validation.phases,
         PluginPhases::REQUEST.union(PluginPhases::REQUEST_BODY)
     );
+
+    // Header-only configuration: the instance trims the unused body phase at
+    // construction (still a subset of the declared phases).
+    let header_only = build_entry(
+        "request-validation",
+        serde_json::json!({ "header_schema": {"type": "object"} }),
+    );
+    assert_eq!(header_only.phases, PluginPhases::REQUEST);
 
     let transformer = build_entry(
         "exit-transformer",

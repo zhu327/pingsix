@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::time::Duration;
 use std::{collections::HashMap, sync::Arc};
 
@@ -106,6 +107,37 @@ pub struct ProxyRoute {
     /// matching. Compiled at build time so the matcher never inspects
     /// plugin names at request time.
     serves_preflight: bool,
+    /// Bitmask of the standard methods in `inner.methods` (0 when the list
+    /// is empty or contains no standard method). Matching a standard
+    /// request method becomes one AND instead of a `Vec` scan; non-standard
+    /// request methods fall back to the exact list comparison.
+    method_mask: u16,
+}
+
+/// Single-bit mask for a standard HTTP method token, 0 for anything else.
+fn method_bit(method: &str) -> u16 {
+    match method {
+        "GET" => 1 << 0,
+        "POST" => 1 << 1,
+        "PUT" => 1 << 2,
+        "DELETE" => 1 << 3,
+        "HEAD" => 1 << 4,
+        "OPTIONS" => 1 << 5,
+        "PATCH" => 1 << 6,
+        "TRACE" => 1 << 7,
+        "CONNECT" => 1 << 8,
+        _ => 0,
+    }
+}
+
+/// Lowercase `host` only when it actually contains an uppercase ASCII byte;
+/// the common already-lowercase case borrows with zero allocation.
+fn lower_host_cow<'a>(host: &'a str) -> Cow<'a, str> {
+    if host.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(host.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(host)
+    }
 }
 
 impl Identifiable for ProxyRoute {
@@ -212,7 +244,10 @@ impl ProxyRoute {
             Arc::new(ProxyPluginExecutor::from_sorted(merged_plugins))
         };
         let serves_preflight = plugin_executor.has_plugin(cors::PLUGIN_NAME);
-
+        let method_mask = route
+            .methods
+            .iter()
+            .fold(0u16, |mask, method| mask | method_bit(method.as_str()));
         let cache_namespace_fingerprint =
             route.cache_namespace_fingerprint(service.as_ref().map(|service| &service.inner));
 
@@ -228,11 +263,29 @@ impl ProxyRoute {
             inline_upstream,
             cache_namespace_fingerprint,
             serves_preflight,
+            method_mask,
         })
     }
 
     fn get_hosts(&self) -> Vec<&str> {
         self.effective_hosts.iter().map(String::as_str).collect()
+    }
+
+    /// Whether this route allows `method`: empty list allows everything,
+    /// standard methods consult the precomputed bitmask, anything else
+    /// falls back to exact comparison against the configured list.
+    fn allows_method(&self, method: &str) -> bool {
+        if self.inner.methods.is_empty() {
+            return true;
+        }
+        let bit = method_bit(method);
+        if bit != 0 {
+            return self.method_mask & bit != 0;
+        }
+        self.inner
+            .methods
+            .iter()
+            .any(|configured| configured.as_str() == method)
     }
 
     /// Return the effective host patterns used to match this route (route
@@ -265,8 +318,6 @@ impl RouteContext for ProxyRoute {
                 self.inner.id
             ))
         })?;
-        let selected_backend = backend.clone();
-
         let peer = backend.ext.get_mut::<HttpPeer>().ok_or_else(|| {
             ProxyError::UpstreamSelection(
                 "Missing selected backend metadata for HttpPeer".to_string(),
@@ -276,12 +327,16 @@ impl RouteContext for ProxyRoute {
         Ok(UpstreamSelection {
             peer: Box::new(peer.clone()),
             upstream,
-            backend: selected_backend,
+            backend,
         })
     }
 
     fn build_plugin_executor(&self) -> Arc<ProxyPluginExecutor> {
         self.plugin_executor.clone()
+    }
+
+    fn needs_credential_digest(&self) -> bool {
+        self.plugin_executor.needs_credential_digest()
     }
 
     fn cache_namespace_fingerprint(&self) -> u64 {
@@ -514,16 +569,18 @@ impl MatchEntry {
         method: &str,
     ) -> RouteMatchResult {
         if let Some(host_str) = host.filter(|h| !h.is_empty()) {
-            let host_lower = host_str.to_ascii_lowercase();
-            if let Some(router) = self.exact_hosts.get(&host_lower) {
-                if let Some(result) = Self::match_uri_method(router, uri, method) {
-                    return Some(result);
-                }
-            }
-            for (suffix, router) in &self.wildcard_hosts {
-                if Self::host_matches_wildcard(&host_lower, suffix) {
+            if !self.exact_hosts.is_empty() || !self.wildcard_hosts.is_empty() {
+                let host_lower = lower_host_cow(host_str);
+                if let Some(router) = self.exact_hosts.get(host_lower.as_ref()) {
                     if let Some(result) = Self::match_uri_method(router, uri, method) {
                         return Some(result);
+                    }
+                }
+                for (suffix, router) in &self.wildcard_hosts {
+                    if Self::host_matches_wildcard(&host_lower, suffix) {
+                        if let Some(result) = Self::match_uri_method(router, uri, method) {
+                            return Some(result);
+                        }
                     }
                 }
             }
@@ -552,8 +609,8 @@ impl MatchEntry {
         }
         let uri = request.uri.path();
         if let Some(host) = get_request_host(request).filter(|host| !host.is_empty()) {
-            let host_lower = host.to_ascii_lowercase();
-            if let Some(router) = self.exact_hosts.get(&host_lower) {
+            let host_lower = lower_host_cow(host);
+            if let Some(router) = self.exact_hosts.get(host_lower.as_ref()) {
                 if let Some(result) =
                     Self::match_preflight_uri(router, uri, method, self.global_cors)
                 {
@@ -580,20 +637,19 @@ impl MatchEntry {
         global_cors: bool,
     ) -> RouteMatchResult {
         let matched = match_router.at(uri).ok()?;
-        let route = matched.value.iter().find(|route| {
-            (global_cors || route.serves_preflight)
-                && (route.inner.methods.is_empty()
-                    || route
-                        .inner
-                        .methods
-                        .iter()
-                        .any(|configured| *configured == method))
-        })?;
-        let params = matched
-            .params
+        let route = matched
+            .value
             .iter()
-            .map(|(key, value)| (key.to_string(), value.to_string()))
-            .collect();
+            .find(|route| (global_cors || route.serves_preflight) && route.allows_method(method))?;
+        let params = if matched.params.is_empty() {
+            Vec::new()
+        } else {
+            matched
+                .params
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect()
+        };
         Some((params, route.clone()))
     }
 
@@ -604,14 +660,7 @@ impl MatchEntry {
         method: &str,
     ) -> RouteMatchResult {
         if let Ok(v) = match_router.at(uri) {
-            let route = v.value.iter().find(|route| {
-                route.inner.methods.is_empty()
-                    || route
-                        .inner
-                        .methods
-                        .iter()
-                        .any(|configured| *configured == method)
-            })?;
+            let route = v.value.iter().find(|route| route.allows_method(method))?;
 
             let params = (!v.params.is_empty()).then(|| {
                 v.params

@@ -177,8 +177,9 @@ pub fn remove_cookie_from_header(
 /// contain literal separator text like `"-"`.
 pub fn apisix_key(session: &mut Session, key: &str, var_combination: bool) -> Cow<'static, str> {
     if var_combination {
-        let (rendered, resolved) =
-            render_apisix_template_with_count(key, |name| resolve_var(session, name).into_owned());
+        let (rendered, resolved) = render_template_impl(key, TemplateOptions::default(), |name| {
+            resolve_var(session, name)
+        });
         if resolved > 0 {
             return Cow::Owned(rendered);
         }
@@ -235,60 +236,178 @@ where
 fn render_template_with_count<F>(
     template: &str,
     options: TemplateOptions,
-    mut resolve: F,
+    resolve: F,
 ) -> (String, usize)
 where
     F: FnMut(&str) -> String,
 {
-    let mut rendered = String::with_capacity(template.len());
-    let mut resolved = 0;
-    let mut chars = template.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if options.escape_dollar && ch == '\\' {
-            if chars.peek() == Some(&'$') {
-                chars.next();
-                rendered.push('$');
-            } else {
-                rendered.push('\\');
-            }
-            continue;
-        }
-        if ch != '$' {
-            rendered.push(ch);
-            continue;
-        }
-        let name = if chars.peek() == Some(&'{') {
-            chars.next();
-            let mut name = String::new();
-            for ch in chars.by_ref() {
-                if ch == '}' {
-                    break;
+    render_template_impl(template, options, resolve)
+}
+
+/// One precompiled segment of a `$name` / `${name}` template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TemplateToken {
+    Literal(String),
+    Var(String),
+}
+
+/// Precompiled `$name` / `${name}` template built once at plugin construction
+/// using the same scanner as [`render_template`], so callers on hot paths
+/// (such as `file-logger`) never re-parse the format string per request.
+#[derive(Debug, Clone)]
+pub struct CompiledTemplate {
+    tokens: Vec<TemplateToken>,
+    capacity_hint: usize,
+}
+
+/// Borrowed segment emitted by [`scan_template`].
+enum TemplateSegment<'a> {
+    Literal(&'a str),
+    Var(&'a str),
+}
+
+impl CompiledTemplate {
+    pub fn new(template: &str, options: TemplateOptions) -> Self {
+        let mut tokens: Vec<TemplateToken> = Vec::new();
+        let mut literal = String::new();
+        scan_template(template, options, |segment| match segment {
+            TemplateSegment::Literal(lit) => literal.push_str(lit),
+            TemplateSegment::Var(var) => {
+                if !literal.is_empty() {
+                    tokens.push(TemplateToken::Literal(std::mem::take(&mut literal)));
                 }
-                name.push(ch);
+                tokens.push(TemplateToken::Var(var.to_string()));
             }
-            name
-        } else {
-            let mut name = String::new();
-            while matches!(chars.peek(), Some(ch) if ch.is_ascii_alphanumeric() || *ch == '_') {
-                name.push(chars.next().expect("peeked character exists"));
-            }
-            name
-        };
-        if name.is_empty() {
-            rendered.push('$');
-        } else {
-            let value = resolve(&name);
-            if !value.is_empty() {
-                resolved += 1;
-            }
-            rendered.push_str(&value);
+        });
+        if !literal.is_empty() {
+            tokens.push(TemplateToken::Literal(literal));
+        }
+        Self {
+            tokens,
+            capacity_hint: template.len() + 32,
         }
     }
+
+    /// Render the compiled template by writing each variable directly into the
+    /// output buffer via `resolve_into`.
+    pub fn render_into<F>(&self, mut resolve_into: F) -> String
+    where
+        F: FnMut(&mut String, &str),
+    {
+        let mut rendered = String::with_capacity(self.capacity_hint);
+        for token in &self.tokens {
+            match token {
+                TemplateToken::Literal(text) => rendered.push_str(text),
+                TemplateToken::Var(name) => resolve_into(&mut rendered, name),
+            }
+        }
+        rendered
+    }
+}
+
+/// Canonical slice-based `$name` / `${name}` scanner shared by both
+/// on-the-fly [`render_template`] and precompiled [`CompiledTemplate`].
+/// Byte scanning is UTF-8-safe because every delimiter is ASCII and variable
+/// names terminate at the first non-ASCII byte.
+fn scan_template<'a, F>(template: &'a str, options: TemplateOptions, mut on_segment: F)
+where
+    F: FnMut(TemplateSegment<'a>),
+{
+    let bytes = template.as_bytes();
+    let mut lit_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if options.escape_dollar && byte == b'\\' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+                if lit_start < i {
+                    on_segment(TemplateSegment::Literal(&template[lit_start..i]));
+                }
+                on_segment(TemplateSegment::Literal("$"));
+                i += 2;
+                lit_start = i;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if byte != b'$' {
+            i += 1;
+            continue;
+        }
+        // Braced `${name}`.
+        if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j] != b'}' {
+                j += 1;
+            }
+            let next = if j < bytes.len() { j + 1 } else { j };
+            let name = &template[i + 2..j];
+            if lit_start < i {
+                on_segment(TemplateSegment::Literal(&template[lit_start..i]));
+            }
+            if name.is_empty() {
+                on_segment(TemplateSegment::Literal("$"));
+            } else {
+                on_segment(TemplateSegment::Var(name));
+            }
+            i = next;
+            lit_start = next;
+            continue;
+        }
+        // Plain `$name`.
+        let mut j = i + 1;
+        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+            j += 1;
+        }
+        if j == i + 1 {
+            on_segment(TemplateSegment::Literal(&template[lit_start..=i]));
+            i += 1;
+            lit_start = i;
+        } else {
+            if lit_start < i {
+                on_segment(TemplateSegment::Literal(&template[lit_start..i]));
+            }
+            on_segment(TemplateSegment::Var(&template[i + 1..j]));
+            i = j;
+            lit_start = j;
+        }
+    }
+    if lit_start < bytes.len() {
+        on_segment(TemplateSegment::Literal(&template[lit_start..]));
+    }
+}
+
+/// On-the-fly template rendering over [`scan_template`]: variable names and
+/// literal runs are `&str` slices of `template`, and the resolver may return
+/// borrowed values (`Cow`) to avoid a temporary `String` per variable.
+fn render_template_impl<F, R>(
+    template: &str,
+    options: TemplateOptions,
+    mut resolve: F,
+) -> (String, usize)
+where
+    F: FnMut(&str) -> R,
+    R: AsRef<str>,
+{
+    let mut rendered = String::with_capacity(template.len());
+    let mut resolved = 0usize;
+    scan_template(template, options, |segment| match segment {
+        TemplateSegment::Literal(lit) => rendered.push_str(lit),
+        TemplateSegment::Var(name) => {
+            let value = resolve(name);
+            if !value.as_ref().is_empty() {
+                resolved += 1;
+            }
+            rendered.push_str(value.as_ref());
+        }
+    });
     (rendered, resolved)
 }
 
 /// Alias for [`render_template_with_count`] with the default (no-escape)
 /// options, kept for existing APISIX-template callers.
+#[cfg(test)]
 fn render_apisix_template_with_count<F>(template: &str, resolve: F) -> (String, usize)
 where
     F: FnMut(&str) -> String,
@@ -302,7 +421,10 @@ where
 /// and the predefined nginx-style names. Literals without `$` are returned
 /// verbatim, so header values like `"30"` survive unchanged.
 pub fn render_apisix_request_template(session: &mut Session, template: &str) -> String {
-    render_apisix_template(template, |name| resolve_var(session, name).into_owned())
+    render_template_impl(template, TemplateOptions::default(), |name| {
+        resolve_var(session, name)
+    })
+    .0
 }
 
 /// Resolve a request-header-scoped nginx-style variable without a live
@@ -326,8 +448,13 @@ pub fn resolve_request_var<'a>(
         return Some(Cow::Borrowed(get_query_value(req, arg).unwrap_or_default()));
     }
     if let Some(header) = name.strip_prefix("http_") {
-        // nginx normalizes header names: `X-Custom-Id` -> `http_x_custom_id`
-        let header_name = header.replace('_', "-");
+        // nginx normalizes header names: `X-Custom-Id` -> `http_x_custom_id`.
+        // Names without `_` (already hyphenated) borrow with no allocation.
+        let header_name: Cow<'_, str> = if header.contains('_') {
+            Cow::Owned(header.replace('_', "-"))
+        } else {
+            Cow::Borrowed(header)
+        };
         return Some(Cow::Borrowed(
             get_req_header_value(req, &header_name).unwrap_or_default(),
         ));

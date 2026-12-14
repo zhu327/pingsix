@@ -448,6 +448,16 @@ pub(crate) fn plugin_upstream_jobs(
 ///
 /// # Errors
 /// Returns `ReadError` for unknown plugin names or configuration parsing failures
+/// Declared phases trimmed by the instance's own `effective_phases`: the
+/// result is always a subset of the inventory declaration, so trimming can
+/// only disable hooks, never enable undeclared ones (fail-closed).
+fn entry_phases(declared: PluginPhases, plugin: &dyn ProxyPlugin) -> PluginPhases {
+    match plugin.effective_phases() {
+        Some(effective) => declared.intersect(effective),
+        None => declared,
+    }
+}
+
 pub(crate) fn build_plugin_with_upstreams(
     name: &str,
     cfg: JsonValue,
@@ -472,7 +482,8 @@ pub(crate) fn build_plugin_with_upstreams(
             factory(cfg, &context)?
         }
     };
-    Ok(PluginEntry::new(plugin, meta.phases))
+    let phases = entry_phases(meta.phases, plugin.as_ref());
+    Ok(PluginEntry::new(plugin, phases))
 }
 
 /// Transform a plugin config's declared secret fields, if any.
@@ -482,7 +493,22 @@ pub(crate) fn transform_plugin_secrets(
     op: crate::utils::encryption::SecretOp,
     keyring: &crate::utils::encryption::KeyringService,
 ) -> ProxyResult<()> {
-    if let Some(transform) = plugin_meta(name).and_then(|meta| meta.secrets_transform) {
+    let Some(meta) = plugin_meta(name) else {
+        // Unknown plugin names fail closed for encrypt/decrypt instead of
+        // silently leaving secret fields untouched. Redaction performs no
+        // crypto, so it stays a no-op (with a warning) for unknown names.
+        return match op {
+            crate::utils::encryption::SecretOp::Redact => {
+                log::warn!("Skipping secret redaction for unknown plugin type '{name}'");
+                Ok(())
+            }
+            crate::utils::encryption::SecretOp::Encrypt
+            | crate::utils::encryption::SecretOp::Decrypt => Err(crate::core::ProxyError::Plugin(
+                format!("Unknown plugin type: {name}"),
+            )),
+        };
+    };
+    if let Some(transform) = meta.secrets_transform {
         transform(config, op, keyring)?;
     }
     Ok(())
@@ -527,10 +553,9 @@ pub(crate) fn build_plugin_entry(
 ) -> ProxyResult<PluginEntry> {
     let meta = plugin_meta(name)
         .ok_or_else(|| ProxyError::Plugin(format!("Unknown plugin type: {name}")))?;
-    Ok(PluginEntry::new(
-        build_plugin(name, cfg, defaults)?,
-        meta.phases,
-    ))
+    let plugin = build_plugin(name, cfg, defaults)?;
+    let phases = entry_phases(meta.phases, plugin.as_ref());
+    Ok(PluginEntry::new(plugin, phases))
 }
 
 #[cfg(test)]
@@ -710,13 +735,30 @@ mod builtin_phases_tests {
             }
             let entry = build_plugin_entry(meta.name, minimal_config(meta.name), &defaults)
                 .unwrap_or_else(|err| panic!("build {}: {err}", meta.name));
+            // Per-instance trimming may narrow the declared phases, but the
+            // pairing must stay a subset of the PLUGIN_META declaration and
+            // must not silently drop every phase of an active plugin.
             assert_eq!(
-                entry.phases, meta.phases,
-                "construction pairs {} with its PLUGIN_META phases",
+                entry.phases,
+                meta.phases.intersect(entry.phases),
+                "construction pairs {} within its PLUGIN_META phases",
                 meta.name
             );
-            assert_partition_matches_phases(&entry, meta.phases, meta.name);
+            if !meta.phases.is_empty() {
+                assert!(
+                    !entry.phases.is_empty(),
+                    "minimal config for {} must not trim away every declared phase",
+                    meta.name
+                );
+            }
+            assert_partition_matches_phases(&entry, entry.phases, meta.name);
         }
+
+        // Legacy file-logger (no `path`) emits via `log::info!`: it must keep
+        // `LOGGING` while trimming unused body-buffering phases.
+        let legacy_file_logger = build_plugin_entry(file_logger::PLUGIN_NAME, json!({}), &defaults)
+            .expect("legacy file-logger builds");
+        assert_eq!(legacy_file_logger.phases, PluginPhases::LOGGING);
 
         let split = traffic_split::create_traffic_split_plugin_with_upstreams(
             json!({"rules":[{"weighted_upstreams":[{"weight": 1}]}]}),
@@ -781,6 +823,32 @@ mod builtin_phases_tests {
             &crate::config::EffectiveDefaults::default(),
         )
         .is_err());
+    }
+
+    #[test]
+    fn unknown_plugin_secret_transform_fails_closed_except_redact() {
+        use crate::utils::encryption::{KeyringService, SecretOp};
+
+        let mut cfg = json!({"password": "s3cret"});
+        for op in [SecretOp::Encrypt, SecretOp::Decrypt] {
+            let err = transform_plugin_secrets(
+                "definitely-not-a-plugin",
+                &mut cfg,
+                op,
+                &KeyringService::disabled(),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("Unknown plugin type"), "{err}");
+        }
+        // Redaction performs no crypto and remains a no-op for unknown names.
+        transform_plugin_secrets(
+            "definitely-not-a-plugin",
+            &mut cfg,
+            SecretOp::Redact,
+            &KeyringService::disabled(),
+        )
+        .unwrap();
+        assert_eq!(cfg["password"], "s3cret");
     }
 
     /// An executor built from `entry` must partition the plugin into exactly

@@ -98,15 +98,17 @@ pub(crate) fn encrypt_for_storage(
 
 /// Decrypt a resource's secret fields for the read API (GET/LIST). Fail-closed:
 /// an undecryptable value surfaces an error rather than leaking ciphertext.
+///
+/// The transform runs unconditionally: `KeyringService::decrypt` passes
+/// plaintext through when encryption is disabled but rejects ciphertext, so
+/// gating on `is_enabled()` would let stored ciphertext survive into the
+/// read/redact round-trip and be written back as if it were plaintext.
 pub(crate) fn decrypt_for_read(
     kind: ResourceKind,
     value: &mut serde_json::Value,
     keyring: &KeyringService,
 ) -> ProxyResult<()> {
-    if keyring.is_enabled() {
-        config::transform_resource_secrets(keyring, kind.as_str(), value, SecretOp::Decrypt)?;
-    }
-    Ok(())
+    config::transform_resource_secrets(keyring, kind.as_str(), value, SecretOp::Decrypt)
 }
 
 #[cfg(test)]
@@ -335,6 +337,33 @@ mod tests {
             &KeyringService::disabled(),
         );
         assert_eq!(resave["uri"], "***");
+    }
+
+    #[test]
+    fn decrypt_for_read_fails_closed_on_ciphertext_when_disabled() {
+        let mut input = serde_json::json!({
+            "cert": "cert-pem",
+            "key": format!("{}deadbeef", crate::utils::encryption::CIPHERTEXT_PREFIX),
+        });
+        let err = decrypt_for_read(ResourceKind::Ssl, &mut input, &KeyringService::disabled())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("data_encryption is disabled"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn decrypt_for_read_passes_plaintext_when_disabled() {
+        let mut input = serde_json::json!({
+            "cert": "cert-pem",
+            "key": "-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----",
+        });
+        decrypt_for_read(ResourceKind::Ssl, &mut input, &KeyringService::disabled()).unwrap();
+        assert_eq!(
+            input["key"],
+            "-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----"
+        );
     }
 
     #[test]

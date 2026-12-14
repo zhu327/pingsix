@@ -23,8 +23,8 @@ use crate::{
     config::Etcd,
     core::{status::StatusStore, ProxyError, ProxyResult},
     proxy::graph_mutation::{
-        ConfigurationGraph, GraphError, ResourceKey, StoreError, StoredChange, StoredGraph,
-        StoredResource, WatchBatch,
+        safe_preparation_error, ConfigurationGraph, GraphError, ResourceKey, StoreError,
+        StoredChange, StoredGraph, StoredResource, WatchBatch,
     },
 };
 
@@ -220,14 +220,14 @@ impl EtcdConfigSync {
                         log::error!("List operation failed for prefix '{}': {:?}", self.config.prefix, err);
                         match &err {
                             SyncError::Transport(_) => {
-                                self.status.record_sync_error(err.to_string());
+                                self.status.record_sync_error(sync_error_summary(&err));
                                 self.reset_client();
                             }
                             SyncError::Data(_) => {
                                 // Broken configuration data: keep the etcd
                                 // connection and readiness on the LKG while
                                 // relisting for an operator repair.
-                                self.status.record_preparation_error(err.to_string());
+                                self.status.record_preparation_error(sync_error_summary(&err));
                             }
                         }
                         if sleep_or_shutdown(LIST_RETRY_DELAY, &shutdown).await {
@@ -252,11 +252,11 @@ impl EtcdConfigSync {
                         log::error!("Watch operation failed for prefix '{}': {:?}", self.config.prefix, err);
                         match &err {
                             SyncError::Transport(_) => {
-                                self.status.record_sync_error(err.to_string());
+                                self.status.record_sync_error(sync_error_summary(&err));
                                 self.reset_client();
                             }
                             SyncError::Data(_) => {
-                                self.status.record_preparation_error(err.to_string());
+                                self.status.record_preparation_error(sync_error_summary(&err));
                             }
                         }
                         if sleep_or_shutdown(WATCH_RETRY_DELAY, &shutdown).await {
@@ -414,6 +414,17 @@ impl From<ProxyError> for SyncError {
     }
 }
 
+/// Stable summary stored in the status view's `last_error`. The full
+/// internal error is written to the sync-loop log only, matching the graph
+/// path's `safe_preparation_error` policy, so `/status/config` never echoes
+/// etcd/graph rejection details verbatim.
+fn sync_error_summary(err: &SyncError) -> String {
+    match err {
+        SyncError::Transport(_) => "etcd sync temporarily unavailable".into(),
+        SyncError::Data(_) => safe_preparation_error(true),
+    }
+}
+
 /// Classify a rejection from the configuration graph authority's ingestion
 /// surface. Invalid candidate data is a data problem, not a transport one: the
 /// sync loop relists without marking etcd disconnected, readiness stays green
@@ -481,6 +492,23 @@ mod tests {
             matches!(transport, SyncError::Transport(_)),
             "{transport:?}"
         );
+    }
+
+    #[test]
+    fn sync_error_summaries_are_stable_and_do_not_echo_internal_details() {
+        let transport = SyncError::Transport(ProxyError::Configuration(
+            "dial internal-etcd.example:2379 refused".into(),
+        ));
+        let summary = sync_error_summary(&transport);
+        assert_eq!(summary, "etcd sync temporarily unavailable");
+        assert!(!summary.contains("internal-etcd"), "{summary}");
+
+        let data = SyncError::Data(ProxyError::Configuration(
+            "Configuration graph rejected input: route r1 references secret-leak".into(),
+        ));
+        let summary = sync_error_summary(&data);
+        assert_eq!(summary, safe_preparation_error(true));
+        assert!(!summary.contains("secret-leak"), "{summary}");
     }
 
     fn list_kv(

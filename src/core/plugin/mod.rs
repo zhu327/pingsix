@@ -235,6 +235,10 @@ impl PluginPhases {
         Self(self.0 | other.0)
     }
 
+    pub const fn intersect(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
@@ -290,6 +294,27 @@ pub trait ProxyPlugin: Send + Sync {
     /// the default is no specs.
     fn health_check_specs(&self) -> Vec<HealthCheckSpec> {
         Vec::new()
+    }
+
+    /// Whether this plugin needs the per-request credential SHA-256 digest
+    /// (shared-cache consumer isolation). Only `proxy-cache` with
+    /// `cache_authenticated_requests && consumer_isolation` returns `true`;
+    /// the service computes the digest only when some plugin in the
+    /// applicable global/route layers needs it. Default `false` keeps the
+    /// digest off the hot path for every other route.
+    fn needs_credential_digest(&self) -> bool {
+        false
+    }
+
+    /// Effective lifecycle phases for this instance, as a subset of the
+    /// phases declared for it at construction (`PLUGIN_META` for builtins).
+    /// `None` (the default) means "all declared phases". Plugins whose body
+    /// handling is config-dependent (e.g. file-logger with body capture off)
+    /// override this to trim unused phases so the executor never dispatches
+    /// empty body hooks per chunk. The executor intersects the result with
+    /// the declared phases, preserving the fail-closed invariant.
+    fn effective_phases(&self) -> Option<PluginPhases> {
+        None
     }
 
     /// Gateway-exit transformation rules contributed by this plugin.

@@ -12,6 +12,7 @@
 //! APISIX, which only observes `upstream_status`.
 
 use std::{
+    borrow::Cow,
     collections::HashSet,
     sync::{Arc, Mutex},
     time::Instant,
@@ -103,12 +104,21 @@ struct BreakerStates {
 }
 
 impl BreakerStates {
-    fn entry(&mut self, key: String) -> &mut BreakerState {
-        if !self.shard.contains_key(&key) && self.shard.len() >= MAX_BREAKER_KEYS {
+    /// Touch-and-create entry. Reserved for state-changing paths
+    /// (unhealthy responses, recovery counting while tripped); the
+    /// closed/healthy happy path uses [`Self::get_mut`] instead so it
+    /// never touches recency, allocates a key, or creates state.
+    fn entry(&mut self, key: &str) -> &mut BreakerState {
+        if !self.shard.contains_key(key) && self.shard.len() >= MAX_BREAKER_KEYS {
             self.shard.evict_oldest();
         }
-        self.shard.touch(&key);
-        self.shard.entry(key).or_default()
+        self.shard.touch(key);
+        self.shard.entry(key.to_string()).or_default()
+    }
+
+    /// Borrow existing state without touching recency or allocating.
+    fn get_mut(&mut self, key: &str) -> Option<&mut BreakerState> {
+        self.shard.get_mut(key)
     }
 }
 
@@ -309,17 +319,19 @@ impl PluginApiBreaker {
     /// attacker-controllable and would let a client rotate subdomains to keep
     /// failure counts from accumulating (bypassing the breaker) or to evict
     /// hot state under LRU pressure.
-    fn state_key(session: &Session, ctx: &ProxyContext) -> String {
+    fn state_key<'a>(session: &Session, ctx: &'a ProxyContext) -> Cow<'a, str> {
         let _ = session;
         match ctx.route.as_ref().map(|route| route.id()) {
-            Some(route_id) if !route_id.is_empty() => route_id.into(),
-            _ => "__global__".to_string(),
+            Some(route_id) if !route_id.is_empty() => Cow::Borrowed(route_id),
+            _ => Cow::Borrowed("__global__"),
         }
     }
 
-    fn is_open(&self, key: String, now: Instant) -> bool {
+    fn is_open(&self, key: &str, now: Instant) -> bool {
         let mut states = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let state = states.entry(key);
+        let Some(state) = states.get_mut(key) else {
+            return false;
+        };
         match state.lasttime {
             Some(lasttime) => {
                 let window = breaker_secs(
@@ -364,7 +376,7 @@ impl ProxyPlugin for PluginApiBreaker {
         session: &mut Session,
         ctx: &mut ProxyContext,
     ) -> Result<FilterVerdict> {
-        if self.is_open(Self::state_key(session, ctx), Instant::now()) {
+        if self.is_open(&Self::state_key(session, ctx), Instant::now()) {
             log::debug!("api-breaker: circuit open, rejecting request");
             return Ok(FilterVerdict::Reject(self.reject(session)));
         }
@@ -382,8 +394,24 @@ impl ProxyPlugin for PluginApiBreaker {
         let is_unhealthy = self.unhealthy_set.contains(status);
         let is_healthy = self.healthy_set.contains(status);
 
+        // Fast paths that must not touch state (previously every response
+        // created/touched an LRU entry under the global lock):
+        // - a status in neither set changes nothing;
+        // - a healthy status on a closed breaker only matters while tripped.
+        if !is_unhealthy && !is_healthy {
+            return Ok(());
+        }
+        let key = Self::state_key(session, ctx);
         let mut states = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let state = states.entry(Self::state_key(session, ctx));
+        if is_healthy
+            && !is_unhealthy
+            && !states
+                .get_mut(&key)
+                .is_some_and(|state| state.lasttime.is_some())
+        {
+            return Ok(());
+        }
+        let state = states.entry(&key);
 
         if is_unhealthy {
             // Unhealthy process (APISIX `_M.log`).
@@ -425,9 +453,9 @@ mod tests {
     fn breaker_state_capacity_evicts_oldest_without_scan() {
         let mut states = BreakerStates::default();
         for i in 0..MAX_BREAKER_KEYS {
-            states.entry(i.to_string());
+            states.entry(&i.to_string());
         }
-        states.entry("new".to_string());
+        states.entry("new");
         assert_eq!(states.shard.len(), MAX_BREAKER_KEYS);
         assert!(!states.shard.contains_key("0"));
         assert!(states.shard.contains_key("new"));

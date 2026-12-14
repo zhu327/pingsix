@@ -14,6 +14,7 @@ mod store;
 mod test_harness;
 pub use authority::{ConfigurationGraph, PublicationState, PublicationView};
 pub use secrets::{redact, restore_redacted_secrets};
+pub(crate) use state::safe_preparation_error;
 pub use store::{
     CommitRevision, GraphCommit, GraphError, GraphStore, InMemoryGraphStore, ResourceKey,
     ResourceKind, ResourceView, SecretMode, SecretOperation, StoreError, StoredChange, StoredGraph,

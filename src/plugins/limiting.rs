@@ -289,8 +289,15 @@ impl<V> Shard<V> {
     /// predicate-driven [`Shard::sweep`] so live state is never evicted.
     pub(crate) fn evict_oldest(&mut self) {
         if let Some((_touch, key)) = self.touch_order.pop_oldest() {
-            self.entries.remove(&key);
+            self.entries.remove(&*key);
         }
+    }
+
+    /// Borrow an entry without touching recency or allocating. Lets
+    /// read-mostly callers (circuit-breaker closed-state checks) skip the
+    /// LRU update entirely on the happy path.
+    pub(crate) fn get_mut(&mut self, key: &str) -> Option<&mut V> {
+        self.entries.get_mut(key)
     }
 
     /// Budgeted recency sweep: examine at most [`CLEANUP_BUDGET`] oldest
@@ -302,8 +309,8 @@ impl<V> Shard<V> {
             let Some((touch, key)) = self.touch_order.pop_oldest() else {
                 break;
             };
-            if self.entries.get(&key).is_none_or(&evict) {
-                self.entries.remove(&key);
+            if self.entries.get(&*key).is_none_or(&evict) {
+                self.entries.remove(&*key);
             } else {
                 match on_miss {
                     // Defer re-insertion until after the loop so a single

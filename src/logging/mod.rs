@@ -249,7 +249,7 @@ impl Service for Logger {
                     // size bound for an existing append-only log file without
                     // returning to a stat syscall for every message.
                     written_bytes = f.metadata().await.map(|m| m.len()).unwrap_or(0);
-                    Some(BufWriter::with_capacity(4096, f))
+                    Some(BufWriter::with_capacity(64 * 1024, f))
                 }
                 Err(e) => {
                     // Runtime fallback marker: the AsyncWriter will now write
@@ -359,7 +359,8 @@ impl Service for Logger {
                                     } else {
                                         match open_log_file(log_file_path).await {
                                             Ok(file) => {
-                                                file_writer = Some(BufWriter::with_capacity(4096, file));
+                                                file_writer =
+                                                    Some(BufWriter::with_capacity(64 * 1024, file));
                                                 written_bytes = 0;
                                                 LOG_ROTATIONS.inc();
                                             }
@@ -628,9 +629,9 @@ mod tests {
             logger.start_service(None, shutdown_rx, 0).await;
         });
 
-        // Messages larger than the 4096-byte BufWriter force an immediate
+        // Messages larger than the 64KiB BufWriter force an immediate
         // underlying write, which fails with ENOSPC.
-        let big = vec![b'x'; 8192];
+        let big = vec![b'x'; 128 * 1024];
         for _ in 0..4 {
             sender.try_send(big.clone()).unwrap();
         }

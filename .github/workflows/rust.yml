@@ -75,10 +75,10 @@ jobs:
     - name: Install cargo-audit
       run: cargo install cargo-audit --version 0.22.2 --locked
 
-    # Mirrors the ignore list in .cargo/audit.toml; kept explicit so the step
-    # stays visible in the workflow. Zero vulnerabilities must remain the bar.
+    # Zero vulnerabilities must remain the bar; the ignore list (currently
+    # empty) lives in .cargo/audit.toml so local and CI runs stay in sync.
     - name: Run cargo audit
-      run: cargo audit --ignore RUSTSEC-2024-0437 --ignore RUSTSEC-2025-0068
+      run: cargo audit
 
   container-smoke:
     needs: build

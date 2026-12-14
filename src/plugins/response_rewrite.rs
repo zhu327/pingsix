@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -18,7 +19,7 @@ use validator::Validate;
 
 use crate::{
     config::UpstreamHashOn,
-    core::{ProxyContext, ProxyError, ProxyPlugin, ProxyResult},
+    core::{PluginPhases, ProxyContext, ProxyError, ProxyPlugin, ProxyResult},
     plugins::config::{parse_and_validate_plugin_config, HeaderValue},
     plugins::ctx_keys::next_instance_ctx_key,
     utils::{apisix_vars::match_apisix_vars, request::request_selector_key},
@@ -185,9 +186,21 @@ impl PluginConfig {
             .map(compile_filter)
             .collect::<ProxyResult<Vec<_>>>()?;
 
+        // Structured `add` entries are raw "Name: value" strings; split and
+        // trim them once here instead of on every response.
+        let structured_add = match &self.headers {
+            Some(HeadersConfig::Structured { add, .. }) => add
+                .iter()
+                .filter_map(|entry| entry.split_once(':'))
+                .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+                .collect(),
+            _ => Vec::new(),
+        };
+
         Ok(Compiled {
             replacement_body,
             filters,
+            structured_add,
             max_resp_body_size: self.max_resp_body_size,
             keys: ContextKeys {
                 matched: next_instance_ctx_key("pingsix_response_rewrite_matched_"),
@@ -311,6 +324,8 @@ struct Compiled {
     replacement_body: Option<Bytes>,
     /// `(regex, replacement, global)` in configuration order.
     filters: Vec<(regex_bytes::Regex, String, bool)>,
+    /// Structured-header `add` entries pre-split into `(name, value)`.
+    structured_add: Vec<(String, String)>,
     max_resp_body_size: u64,
     keys: ContextKeys,
 }
@@ -480,19 +495,21 @@ impl Compiled {
 
     /// Byte-preserving filter application used by the body phase.
     fn apply_filters_bytes(&self, body: &[u8]) -> Vec<u8> {
-        let mut current = body.to_vec();
+        // `regex_bytes` replacements borrow when nothing matches: only pay
+        // for the owned copy once a filter actually rewrites the body.
+        let mut owned: Option<Vec<u8>> = None;
         for (regex, replacement, global) in &self.filters {
-            if *global {
-                current = regex
-                    .replace_all(&current, replacement.as_bytes())
-                    .into_owned();
+            let view: &[u8] = owned.as_deref().unwrap_or(body);
+            let replaced = if *global {
+                regex.replace_all(view, replacement.as_bytes())
             } else {
-                current = regex
-                    .replacen(&current, 1, replacement.as_bytes())
-                    .into_owned();
+                regex.replacen(view, 1, replacement.as_bytes())
+            };
+            if let Cow::Owned(bytes) = replaced {
+                owned = Some(bytes);
             }
         }
-        current
+        owned.unwrap_or_else(|| body.to_vec())
     }
 }
 
@@ -505,7 +522,13 @@ impl PluginResponseRewrite {
     /// Expand the documented response-rewrite variables. Unknown `$name`
     /// sequences are deliberately preserved rather than silently erased.
     fn expand_vars(&self, session: &mut Session, ctx: &ProxyContext, val: &str) -> String {
-        let remote_addr = request_selector_key(session, &UpstreamHashOn::VARS, "remote_addr");
+        // Resolving `remote_addr` formats the client IP into a String; skip
+        // it unless the value actually references the variable.
+        let remote_addr: Cow<'_, str> = if val.contains("remote_addr") {
+            request_selector_key(session, &UpstreamHashOn::VARS, "remote_addr")
+        } else {
+            Cow::Borrowed("")
+        };
         Self::expand_template(
             val,
             &remote_addr,
@@ -609,6 +632,16 @@ impl ProxyPlugin for PluginResponseRewrite {
     fn name(&self) -> &str {
         PLUGIN_NAME
     }
+
+    fn effective_phases(&self) -> Option<PluginPhases> {
+        // The body hook only buffers when a body rewrite is configured;
+        // header-only rewrites keep just the response phase.
+        let mut phases = PluginPhases::RESPONSE;
+        if self.compiled.rewrites_body() {
+            phases = phases.union(PluginPhases::RESPONSE_BODY);
+        }
+        Some(phases)
+    }
     fn priority(&self) -> i32 {
         PRIORITY
     }
@@ -680,13 +713,12 @@ impl ProxyPlugin for PluginResponseRewrite {
                         upstream_response.insert_header(k.clone(), val)?;
                     }
                 }
-                HeadersConfig::Structured { add, set, remove } => {
-                    // APISIX applies add, then set, then remove.
-                    for entry in add {
-                        if let Some((k, v)) = entry.split_once(':') {
-                            let val = self.expand_vars(session, ctx, v.trim());
-                            upstream_response.append_header(k.trim().to_string(), val)?;
-                        }
+                HeadersConfig::Structured { set, remove, .. } => {
+                    // APISIX applies add, then set, then remove. `add`
+                    // entries were split/trimmed once at compile time.
+                    for (k, v) in &self.compiled.structured_add {
+                        let val = self.expand_vars(session, ctx, v);
+                        upstream_response.append_header(k.clone(), val)?;
                     }
                     for (k, v) in set {
                         let rendered = v.render();

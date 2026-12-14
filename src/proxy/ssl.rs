@@ -1,8 +1,9 @@
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use log;
-use matchit::Router as MatchRouter;
 use pingora::listeners::TlsAccept;
 use pingora::tls::ext;
 use pingora::tls::pkey::PKey;
@@ -115,9 +116,11 @@ impl ProxySSL {
 /// that is a separate product decision and lives in `route.rs`.
 #[derive(Default)]
 pub struct MatchEntry {
-    /// Exact (non-wildcard) SNI hosts, stored reversed so matchit matches by
-    /// suffix. An exact entry always beats any wildcard.
-    snis: MatchRouter<Arc<ProxySSL>>,
+    /// Exact (non-wildcard) SNI hosts, lowercased. An exact entry always
+    /// beats any wildcard. A plain hash map replaces the reversed-string
+    /// radix tree: exact lookup needs no suffix structure, and it avoids
+    /// allocating a reversed copy of every SNI per handshake.
+    snis: HashMap<String, Arc<ProxySSL>>,
     /// `*.suffix` wildcards. Sorted longest-suffix-first at build time so the
     /// most specific match wins. Each matches a single label in front of
     /// `suffix`.
@@ -173,15 +176,13 @@ impl MatchEntry {
                 self.wildcards.push((suffix.to_string(), proxy_ssl.clone()));
                 continue;
             }
-            let reversed: String = normalized.chars().rev().collect();
-            self.snis
-                .insert(reversed, proxy_ssl.clone())
-                .map_err(|error| {
-                    ProxyError::Configuration(format!(
-                        "Failed to insert TLS SNI '{sni}' for '{}': {error}",
-                        proxy_ssl.inner.id
-                    ))
-                })?;
+            if self.snis.contains_key(&normalized) {
+                return Err(ProxyError::Configuration(format!(
+                    "Failed to insert TLS SNI '{sni}' for '{}': duplicate SNI",
+                    proxy_ssl.inner.id
+                )));
+            }
+            self.snis.insert(normalized, proxy_ssl.clone());
         }
 
         Ok(())
@@ -189,14 +190,19 @@ impl MatchEntry {
 
     /// Matches an SNI to an SSL (ASCII case-insensitive).
     pub(crate) fn match_sni(&self, sni: &str) -> Option<Arc<ProxySSL>> {
-        let normalized = sni.to_ascii_lowercase();
+        // Already-lowercase SNIs (the overwhelmingly common case) borrow
+        // with zero allocation; only mixed-case input pays for a copy.
+        let normalized: Cow<'_, str> = if sni.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(sni.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(sni)
+        };
 
         log::debug!("match sni: {sni:?}");
 
-        // 1. Exact SNI (reversed, case-insensitive).
-        let reversed: String = normalized.chars().rev().collect();
-        if let Ok(v) = self.snis.at(&reversed) {
-            return Some(v.value.clone());
+        // 1. Exact SNI (case-insensitive).
+        if let Some(ssl) = self.snis.get(normalized.as_ref()) {
+            return Some(ssl.clone());
         }
 
         // 2. Single-label wildcard, most specific first.
@@ -278,11 +284,15 @@ impl TlsAccept for DynamicCert {
             .servername(NameType::HOST_NAME)
             .unwrap_or(DEFAULT_SERVER_NAME);
 
-        let runtime = self.runtime.load();
-        let proxy_ssl = runtime
-            .ssl_matcher
-            .match_sni(sni)
-            .unwrap_or_else(|| self.default.clone());
+        // Guard-scoped snapshot read: `match_sni` returns an owned `Arc`,
+        // so the zero-atomic guard drops before any cert application work.
+        let proxy_ssl = {
+            let runtime = self.runtime.load_guard();
+            runtime
+                .ssl_matcher
+                .match_sni(sni)
+                .unwrap_or_else(|| self.default.clone())
+        };
 
         if let Err(e) = ext::ssl_use_certificate(ssl, &proxy_ssl.parsed_cert) {
             log::error!("Failed to use certificate: {e}");

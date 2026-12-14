@@ -6,7 +6,7 @@ use std::{
 };
 
 use once_cell::sync::Lazy;
-use prometheus::{register_int_counter_vec, IntCounterVec};
+use prometheus::{register_int_counter_vec, IntCounter, IntCounterVec};
 
 use async_trait::async_trait;
 use http::StatusCode;
@@ -57,16 +57,18 @@ struct RateLimitQuota {
     limit: u32,
     remaining: isize,
     reset: u32,
-    current_count: isize,
     header_prefix: String,
 }
 
 /// One request-scoped rate limit: either a matching rule or the plugin-level
 /// `count`/`time_window` fallback.
-struct LimitSelection {
+struct LimitSelection<'a> {
     count: u32,
     time_window: u32,
-    header_prefix: String,
+    /// Borrowed from the static plugin config in the common case — the
+    /// prefix never changes per request, so cloning a `String` into every
+    /// selection was pure churn.
+    header_prefix: Cow<'a, str>,
     /// `true` when this selection comes from an APISIX `rules` entry. Rule
     /// keys use APISIX semantics: an absent variable renders an empty key and
     /// is still limited, while the pingsix `key_missing_policy` only applies
@@ -89,6 +91,14 @@ static RATE_LIMIT_REQUESTS: Lazy<IntCounterVec> = Lazy::new(|| {
     )
     .expect("rate-limit metric registration must succeed")
 });
+
+/// Pre-bound outcome counters: the label set is closed
+/// (`allowed|rejected` × `local`), so resolving the child once turns the
+/// per-request `with_label_values` hash + lock into one atomic increment.
+static RATE_LIMIT_ALLOWED: Lazy<IntCounter> =
+    Lazy::new(|| RATE_LIMIT_REQUESTS.with_label_values(&["allowed", "local"]));
+static RATE_LIMIT_REJECTED: Lazy<IntCounter> =
+    Lazy::new(|| RATE_LIMIT_REQUESTS.with_label_values(&["rejected", "local"]));
 
 /// Creates a Limit Count plugin instance with the given configuration.
 /// This plugin enforces rate limiting on requests based on a key derived from the request
@@ -576,14 +586,10 @@ impl ProxyPlugin for PluginRateLimit {
             // APISIX returns 500 when a rules-branch config matches no rule,
             // unless allow_degradation explicitly permits the request.
             if self.config.allow_degradation {
-                RATE_LIMIT_REQUESTS
-                    .with_label_values(&["allowed", "local"])
-                    .inc();
+                RATE_LIMIT_ALLOWED.inc();
                 return Ok(FilterVerdict::Continue);
             }
-            RATE_LIMIT_REQUESTS
-                .with_label_values(&["rejected", "local"])
-                .inc();
+            RATE_LIMIT_REJECTED.inc();
             return Ok(FilterVerdict::Reject(rejection(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Some("failed to get rate limit rules"),
@@ -604,14 +610,10 @@ impl ProxyPlugin for PluginRateLimit {
             let outcome = self.check_rate_limit(&selection, key.as_ref());
 
             if outcome.limited {
-                RATE_LIMIT_REQUESTS
-                    .with_label_values(&["rejected", "local"])
-                    .inc();
+                RATE_LIMIT_REJECTED.inc();
                 return Ok(self.handle_rate_limit(&selection, outcome.current_count));
             }
-            RATE_LIMIT_REQUESTS
-                .with_label_values(&["allowed", "local"])
-                .inc();
+            RATE_LIMIT_ALLOWED.inc();
 
             // Store rate limit info in context for potential use by other plugins
             if self.config.show_limit_quota_header {
@@ -619,8 +621,7 @@ impl ProxyPlugin for PluginRateLimit {
                     limit: selection.count,
                     remaining: outcome.remaining,
                     reset: selection.time_window,
-                    current_count: outcome.current_count,
-                    header_prefix: selection.header_prefix.clone(),
+                    header_prefix: selection.header_prefix.clone().into_owned(),
                 });
             }
         }
@@ -641,18 +642,7 @@ impl ProxyPlugin for PluginRateLimit {
         if self.config.show_limit_quota_header {
             if let Some(quotas) = ctx.get::<Vec<RateLimitQuota>>(&self.quota_key) {
                 for quota in quotas {
-                    let headers = build_rate_limit_headers(
-                        quota.limit,
-                        quota.remaining,
-                        quota.reset,
-                        quota.current_count,
-                        true,
-                        &quota.header_prefix,
-                        HeaderPath::Success,
-                    );
-                    for (name, value) in headers {
-                        upstream_response.insert_header(name, value)?;
-                    }
+                    insert_rate_limit_headers(upstream_response, quota)?;
                 }
             }
         }
@@ -662,14 +652,18 @@ impl ProxyPlugin for PluginRateLimit {
 
 impl PluginRateLimit {
     /// The plugin-level branch, when the oneOf validation guarantees it.
-    fn main_selection(&self) -> Option<LimitSelection> {
+    fn main_selection(&self) -> Option<LimitSelection<'_>> {
         let (Some(count), Some(time_window)) = (self.config.count, self.config.time_window) else {
             return None;
         };
         Some(LimitSelection {
             count,
             time_window,
-            header_prefix: self.config.header_prefix.clone().unwrap_or_default(),
+            header_prefix: self
+                .config
+                .header_prefix
+                .as_deref()
+                .map_or(Cow::Borrowed(""), Cow::Borrowed),
             from_rule: false,
         })
     }
@@ -695,10 +689,10 @@ impl PluginRateLimit {
     /// back to the plugin-level `count`/`time_window` branch. Returns `None`
     /// when the rules branch is configured but no rule applies; the caller
     /// turns that into 500 or `allow_degradation` pass, mirroring APISIX.
-    fn select_limits(
-        &self,
+    fn select_limits<'a>(
+        &'a self,
         session: &mut Session,
-    ) -> Option<Vec<(Cow<'static, str>, LimitSelection)>> {
+    ) -> Option<Vec<(Cow<'static, str>, LimitSelection<'a>)>> {
         if !self.config.rules.is_empty() {
             return select_rules(
                 session,
@@ -714,8 +708,8 @@ impl PluginRateLimit {
                             // 1-based index when `header_prefix` is omitted.
                             header_prefix: rule
                                 .header_prefix
-                                .clone()
-                                .unwrap_or_else(|| (index + 1).to_string()),
+                                .as_deref()
+                                .map_or_else(|| Cow::Owned((index + 1).to_string()), Cow::Borrowed),
                             from_rule: true,
                         },
                     )
@@ -750,15 +744,11 @@ impl PluginRateLimit {
     fn handle_missing_key(&self, _session: &mut Session, ctx: &mut ProxyContext) -> FilterVerdict {
         match self.config.key_missing_policy {
             KeyMissingPolicy::Allow => {
-                RATE_LIMIT_REQUESTS
-                    .with_label_values(&["allowed", "local"])
-                    .inc();
+                RATE_LIMIT_ALLOWED.inc();
                 FilterVerdict::Continue
             }
             KeyMissingPolicy::Deny => {
-                RATE_LIMIT_REQUESTS
-                    .with_label_values(&["rejected", "local"])
-                    .inc();
+                RATE_LIMIT_REJECTED.inc();
                 FilterVerdict::Reject(rejection(
                     StatusCode::BAD_REQUEST,
                     Some("Missing required key for rate limiting"),
@@ -773,14 +763,10 @@ impl PluginRateLimit {
                 let outcome = self.check_rate_limit(&selection, "_default_rate_limit_key");
 
                 if outcome.limited {
-                    RATE_LIMIT_REQUESTS
-                        .with_label_values(&["rejected", "local"])
-                        .inc();
+                    RATE_LIMIT_REJECTED.inc();
                     self.handle_rate_limit(&selection, outcome.current_count)
                 } else {
-                    RATE_LIMIT_REQUESTS
-                        .with_label_values(&["allowed", "local"])
-                        .inc();
+                    RATE_LIMIT_ALLOWED.inc();
                     if self.config.show_limit_quota_header {
                         ctx.set(
                             self.quota_key.clone(),
@@ -788,8 +774,7 @@ impl PluginRateLimit {
                                 limit: selection.count,
                                 remaining: outcome.remaining,
                                 reset: selection.time_window,
-                                current_count: outcome.current_count,
-                                header_prefix: selection.header_prefix.clone(),
+                                header_prefix: selection.header_prefix.clone().into_owned(),
                             }],
                         );
                     }
@@ -800,7 +785,7 @@ impl PluginRateLimit {
     }
 
     /// Check if the request exceeds the rate limit and return detailed information
-    fn check_rate_limit(&self, selection: &LimitSelection, key: &str) -> LimitOutcome {
+    fn check_rate_limit(&self, selection: &LimitSelection<'_>, key: &str) -> LimitOutcome {
         let namespaced = self.storage_key(key);
         let current_count = match (self.group_state.as_ref(), self.config.window_type) {
             (Some(group), WindowType::Fixed) => group.observe(
@@ -843,7 +828,11 @@ impl PluginRateLimit {
     /// quota headers. The downstream connection is marked for closure
     /// (`close_connection`, applied by the pipeline's single write — the
     /// historical `session.set_keepalive(None)` on 429s).
-    fn handle_rate_limit(&self, selection: &LimitSelection, current_count: isize) -> FilterVerdict {
+    fn handle_rate_limit(
+        &self,
+        selection: &LimitSelection<'_>,
+        current_count: isize,
+    ) -> FilterVerdict {
         let headers = build_rate_limit_headers(
             selection.count,
             (selection.count as isize - current_count).max(0),
@@ -890,10 +879,97 @@ enum HeaderPath {
     Rejection,
 }
 
-/// Build the rate-limit response headers.
+/// Format an `i64` into a stack buffer (no heap allocation), for quota
+/// header values that are copied into the response header map anyway.
+fn format_i64_into(buf: &mut [u8; 20], value: i64) -> &str {
+    let mut n = value.unsigned_abs();
+    let mut i = buf.len();
+    if n == 0 {
+        buf[i - 1] = b'0';
+        return std::str::from_utf8(&buf[i - 1..]).expect("digit is ASCII");
+    }
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    if value < 0 {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    std::str::from_utf8(&buf[i..]).expect("formatted integer is ASCII")
+}
+
+/// Canonical rate-limit header emitter shared by both the zero-allocation
+/// success path (`insert_rate_limit_headers`) and the rejection header builder
+/// (`build_rate_limit_headers`).
 ///
 /// `X-RateLimit-Scope: local` advertises that this limiter is per-instance/in-memory,
 /// so operators know the effective limit scales with replica count.
+fn for_each_rate_limit_header<E>(
+    count: u32,
+    remaining: isize,
+    time_window: u32,
+    current_count: isize,
+    header_prefix: &str,
+    path: HeaderPath,
+    mut emit: impl FnMut(Cow<'static, str>, &str) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    let mut buf = [0u8; 20];
+    let header_name = |base: &'static str| -> Cow<'static, str> {
+        if header_prefix.is_empty() {
+            Cow::Borrowed(base)
+        } else {
+            Cow::Owned(rate_limit_header_name(header_prefix, base))
+        }
+    };
+    emit(
+        header_name("X-RateLimit-Limit"),
+        format_i64_into(&mut buf, count as i64),
+    )?;
+    emit(
+        header_name("X-RateLimit-Remaining"),
+        format_i64_into(&mut buf, remaining as i64),
+    )?;
+    emit(
+        header_name("X-RateLimit-Reset"),
+        format_i64_into(&mut buf, time_window as i64),
+    )?;
+    emit(Cow::Borrowed("X-RateLimit-Scope"), "local")?;
+    if path == HeaderPath::Rejection {
+        emit(
+            header_name("X-RateLimit-Used"),
+            format_i64_into(&mut buf, current_count as i64),
+        )?;
+        emit(
+            Cow::Borrowed("Retry-After"),
+            format_i64_into(&mut buf, time_window as i64),
+        )?;
+    }
+    Ok(())
+}
+
+/// Success-path quota headers written straight into the response: no
+/// intermediate `Vec<(String, String)>`, and values are formatted into a
+/// stack buffer instead of allocating a `String` per header.
+fn insert_rate_limit_headers(
+    resp: &mut pingora_http::ResponseHeader,
+    quota: &RateLimitQuota,
+) -> Result<()> {
+    for_each_rate_limit_header(
+        quota.limit,
+        quota.remaining,
+        quota.reset,
+        0,
+        quota.header_prefix.as_str(),
+        HeaderPath::Success,
+        |name, value| match name {
+            Cow::Borrowed(static_name) => resp.insert_header(static_name, value),
+            Cow::Owned(owned_name) => resp.insert_header(owned_name, value),
+        },
+    )
+}
+
 fn build_rate_limit_headers(
     count: u32,
     remaining: isize,
@@ -907,28 +983,20 @@ fn build_rate_limit_headers(
         return Vec::new();
     }
 
-    let mut headers = vec![
-        (
-            rate_limit_header_name(header_prefix, "X-RateLimit-Limit"),
-            count.to_string(),
-        ),
-        (
-            rate_limit_header_name(header_prefix, "X-RateLimit-Remaining"),
-            remaining.to_string(),
-        ),
-        (
-            rate_limit_header_name(header_prefix, "X-RateLimit-Reset"),
-            time_window.to_string(),
-        ),
-        ("X-RateLimit-Scope".to_string(), "local".to_string()),
-    ];
-    if path == HeaderPath::Rejection {
-        headers.push((
-            rate_limit_header_name(header_prefix, "X-RateLimit-Used"),
-            current_count.to_string(),
-        ));
-        headers.push(("Retry-After".to_string(), time_window.to_string()));
-    }
+    let capacity = if path == HeaderPath::Rejection { 6 } else { 4 };
+    let mut headers = Vec::with_capacity(capacity);
+    let _ = for_each_rate_limit_header::<std::convert::Infallible>(
+        count,
+        remaining,
+        time_window,
+        current_count,
+        header_prefix,
+        path,
+        |name, value| {
+            headers.push((name.into_owned(), value.to_string()));
+            Ok(())
+        },
+    );
     headers
 }
 
@@ -997,6 +1065,24 @@ mod tests {
                 "X-RateLimit-Scope",
             ]
         );
+    }
+
+    #[test]
+    fn insert_rate_limit_headers_matches_success_contract() {
+        let mut resp = pingora_http::ResponseHeader::build(200, None).unwrap();
+        let quota = RateLimitQuota {
+            limit: 10,
+            remaining: 3,
+            reset: 60,
+            header_prefix: "api".to_string(),
+        };
+        insert_rate_limit_headers(&mut resp, &quota).unwrap();
+        assert_eq!(resp.headers.get("X-api-RateLimit-Limit").unwrap(), "10");
+        assert_eq!(resp.headers.get("X-api-RateLimit-Remaining").unwrap(), "3");
+        assert_eq!(resp.headers.get("X-api-RateLimit-Reset").unwrap(), "60");
+        assert_eq!(resp.headers.get("X-RateLimit-Scope").unwrap(), "local");
+        assert!(resp.headers.get("X-api-RateLimit-Used").is_none());
+        assert!(resp.headers.get("Retry-After").is_none());
     }
 
     #[test]

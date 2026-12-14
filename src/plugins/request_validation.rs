@@ -22,7 +22,7 @@
 //! nil), a duplicated `Content-Type` header is rejected as ambiguous, and
 //! buffering is bounded by `max_req_body_size` (default 64 MiB).
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
@@ -35,7 +35,9 @@ use serde_json::Value as JsonValue;
 use validator::Validate;
 
 use crate::{
-    core::{FilterVerdict, ProxyContext, ProxyError, ProxyPlugin, ProxyResult, Rejection},
+    core::{
+        FilterVerdict, PluginPhases, ProxyContext, ProxyError, ProxyPlugin, ProxyResult, Rejection,
+    },
     plugins::config::parse_and_validate_plugin_config,
 };
 
@@ -124,6 +126,9 @@ impl TryFrom<JsonValue> for PluginConfig {
 /// Compiled validation artifacts, built once at plugin construction.
 struct Compiled {
     header_validator: Option<Arc<Validator>>,
+    /// Precompiled `(HeaderName, titled_key)` list for simple header schemas
+    /// (see [`header_filter_keys`]); `None` builds the full header view.
+    header_filter: Option<Arc<Vec<(http::HeaderName, String)>>>,
     body_validator: Option<Arc<Validator>>,
     max_req_body_size: u64,
     rejected_code: u16,
@@ -149,6 +154,11 @@ impl PluginConfig {
 
         Ok(Compiled {
             header_validator: compile(&self.header_schema, "header_schema")?,
+            header_filter: self
+                .header_schema
+                .as_ref()
+                .and_then(header_filter_keys)
+                .map(Arc::new),
             body_validator: compile(&self.body_schema, "body_schema")?,
             max_req_body_size: self.max_req_body_size,
             rejected_code: self.rejected_code,
@@ -178,13 +188,99 @@ fn titled_header_name(name: &str) -> String {
     out
 }
 
+/// Header names a simple `header_schema` can meaningfully inspect, when
+/// the schema is a plain object-with-properties shape (no
+/// `additionalProperties`, pattern/min/max-properties constraints, or
+/// combinators): validation outcome is then decided solely by those
+/// properties, so `headers_to_json_filtered` can look up only those headers
+/// directly via `HeaderMap::get_all` without scanning or title-casing every
+/// other request header. Anything richer returns `None` (full view built).
+fn header_filter_keys(schema: &JsonValue) -> Option<Vec<(http::HeaderName, String)>> {
+    let object = schema.as_object()?;
+    const SIMPLE_KEYS: [&str; 6] = [
+        "type",
+        "properties",
+        "required",
+        "$schema",
+        "title",
+        "description",
+    ];
+    if object
+        .keys()
+        .any(|key| !SIMPLE_KEYS.contains(&key.as_str()))
+    {
+        return None;
+    }
+    let properties = object.get("properties")?.as_object()?;
+    let required = object
+        .get("required")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|value| value.as_str());
+
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut entries: Vec<(http::HeaderName, String)> = Vec::new();
+    for key in properties.keys().map(String::as_str).chain(required) {
+        if !seen.insert(key) {
+            continue;
+        }
+        // `headers_to_json` only ever produces `titled_header_name(name)` keys,
+        // so non-canonical or non-header property names can never match a
+        // request header and can be skipped up front.
+        if titled_header_name(key) != key {
+            continue;
+        }
+        if let Ok(header_name) = http::HeaderName::from_bytes(key.as_bytes()) {
+            entries.push((header_name, key.to_string()));
+        }
+    }
+    Some(entries)
+}
+
 /// Convert request headers into the JSON object JSON Schema validates
 /// against. Repeated headers become arrays (ngx table semantics) and names
 /// are canonicalized to title case.
 pub(crate) fn headers_to_json(headers: &HeaderMap) -> JsonValue {
+    headers_to_json_filtered(headers, None)
+}
+
+/// [`headers_to_json`] with an optional precompiled header filter (see
+/// [`header_filter_keys`]): when present, looks up only the schema's headers
+/// directly via `HeaderMap::get_all`, avoiding scanning and title-casing
+/// unrelated request headers.
+pub(crate) fn headers_to_json_filtered(
+    headers: &HeaderMap,
+    filter: Option<&[(http::HeaderName, String)]>,
+) -> JsonValue {
     use serde_json::{Map, Value};
 
     let mut map: Map<String, Value> = Map::new();
+    if let Some(entries) = filter {
+        for (header_name, key) in entries {
+            let mut iter = headers.get_all(header_name).iter();
+            let Some(first) = iter.next() else {
+                continue;
+            };
+            let first_val = first.to_str().map(str::to_string).unwrap_or_default();
+            if let Some(second) = iter.next() {
+                let mut values = vec![
+                    Value::String(first_val),
+                    Value::String(second.to_str().map(str::to_string).unwrap_or_default()),
+                ];
+                for rest in iter {
+                    values.push(Value::String(
+                        rest.to_str().map(str::to_string).unwrap_or_default(),
+                    ));
+                }
+                map.insert(key.clone(), Value::Array(values));
+            } else {
+                map.insert(key.clone(), Value::String(first_val));
+            }
+        }
+        return Value::Object(map);
+    }
+
     for (name, value) in headers {
         let key = titled_header_name(name.as_str());
         let value = value.to_str().map(str::to_string).unwrap_or_default();
@@ -296,6 +392,15 @@ impl ProxyPlugin for PluginRequestValidation {
         PLUGIN_NAME
     }
 
+    fn effective_phases(&self) -> Option<PluginPhases> {
+        // The body hook is a pass-through unless a body schema compiled.
+        let mut phases = PluginPhases::REQUEST;
+        if self.compiled.body_validator.is_some() {
+            phases = phases.union(PluginPhases::REQUEST_BODY);
+        }
+        Some(phases)
+    }
+
     fn priority(&self) -> i32 {
         PRIORITY
     }
@@ -309,7 +414,10 @@ impl ProxyPlugin for PluginRequestValidation {
 
         // 1. Header schema validation.
         if let Some(validator) = &self.compiled.header_validator {
-            let instance = headers_to_json(headers);
+            let instance = match self.compiled.header_filter.as_deref() {
+                Some(filter) => headers_to_json_filtered(headers, Some(filter.as_slice())),
+                None => headers_to_json(headers),
+            };
             if !validator.is_valid(&instance) {
                 log::debug!("request-validation: header schema violation");
                 let detail = first_error(validator, &instance);
@@ -552,6 +660,54 @@ mod tests {
         assert!(!validator.is_valid(&headers_to_json(&bad)));
 
         assert!(!validator.is_valid(&headers_to_json(&HeaderMap::new())));
+    }
+
+    #[test]
+    fn header_filter_keys_accepts_simple_and_bails_on_rich_schemas() {
+        let simple = serde_json::json!({
+            "type": "object",
+            "required": ["X-Api-Version"],
+            "properties": {
+                "X-Api-Version": {"type": "string"},
+                "X-Tag": {"type": "array"}
+            }
+        });
+        let filter = header_filter_keys(&simple).expect("simple schema builds filter");
+        assert_eq!(filter.len(), 2);
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-version", "v1".parse().unwrap());
+        headers.append("x-tag", "a".parse().unwrap());
+        headers.append("x-tag", "b".parse().unwrap());
+        headers.insert("x-ignored", "noise".parse().unwrap());
+
+        let view = headers_to_json_filtered(&headers, Some(&filter));
+        assert_eq!(view["X-Api-Version"], serde_json::json!("v1"));
+        assert_eq!(view["X-Tag"], serde_json::json!(["a", "b"]));
+        assert!(view.get("X-Ignored").is_none());
+
+        // Rich constraints must fall back to `None` (full header view).
+        for rich in [
+            serde_json::json!({
+                "type": "object",
+                "properties": {"X-A": {"type": "string"}},
+                "additionalProperties": false
+            }),
+            serde_json::json!({
+                "type": "object",
+                "properties": {"X-A": {"type": "string"}},
+                "minProperties": 2
+            }),
+            serde_json::json!({
+                "type": "object",
+                "required": ["X-Only-Required"]
+            }),
+        ] {
+            assert!(
+                header_filter_keys(&rich).is_none(),
+                "rich schema must not use property filter: {rich}"
+            );
+        }
     }
 
     #[test]

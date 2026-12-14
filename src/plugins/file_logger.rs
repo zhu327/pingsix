@@ -1,6 +1,6 @@
 use std::{
     fs::{File, OpenOptions},
-    io::Write,
+    io::{BufWriter, Write},
     path::{Component, Path},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::{
-    core::{ProxyContext, ProxyError, ProxyPlugin, ProxyResult},
+    core::{PluginPhases, ProxyContext, ProxyError, ProxyPlugin, ProxyResult},
     plugins::ctx_keys::next_instance_ctx_key,
     utils::request,
 };
@@ -402,27 +402,39 @@ impl FileLogWriter {
 /// [`SHUTDOWN_DRAIN_BUDGET`] further lines have been written, after which the
 /// rest of the queue is abandoned. Returns the number of abandoned lines (0
 /// when everything accepted was flushed).
-fn run_writer<W: Write>(mut file: W, receiver: Receiver<Vec<u8>>, closing: &AtomicBool) -> usize {
+fn run_writer<W: Write>(file: W, receiver: Receiver<Vec<u8>>, closing: &AtomicBool) -> usize {
+    // Buffered writes: without this wrapper every log line paid a separate
+    // `write(2)` syscall. Lines are drained in batches (everything already
+    // queued) and flushed whenever the queue momentarily empties, so idle
+    // latency is unchanged while bursts collapse into few large writes.
+    let mut file = BufWriter::with_capacity(64 * 1024, file);
     let mut closing_seen = false;
     let mut drained_after_close = 0usize;
     let mut abandoned = 0usize;
-    while let Ok(line) = receiver.recv() {
-        if let Err(write_error) = file.write_all(&line) {
-            error!("file-logger: failed to write log entry: {write_error}");
-        }
-        if !closing_seen {
-            closing_seen = closing.load(Ordering::Acquire);
-        }
-        if closing_seen {
-            drained_after_close += 1;
-            if drained_after_close >= SHUTDOWN_DRAIN_BUDGET {
-                abandoned = std::iter::from_fn(|| receiver.try_recv().ok()).count();
-                error!(
-                    "file-logger: shutdown drain budget of {SHUTDOWN_DRAIN_BUDGET} lines \
-                     reached; abandoning {abandoned} queued log lines"
-                );
-                break;
+    'outer: while let Ok(line) = receiver.recv() {
+        let mut current = Some(line);
+        while let Some(line) = current {
+            if let Err(write_error) = file.write_all(&line) {
+                error!("file-logger: failed to write log entry: {write_error}");
             }
+            if !closing_seen {
+                closing_seen = closing.load(Ordering::Acquire);
+            }
+            if closing_seen {
+                drained_after_close += 1;
+                if drained_after_close >= SHUTDOWN_DRAIN_BUDGET {
+                    abandoned = std::iter::from_fn(|| receiver.try_recv().ok()).count();
+                    error!(
+                        "file-logger: shutdown drain budget of {SHUTDOWN_DRAIN_BUDGET} lines \
+                         reached; abandoning {abandoned} queued log lines"
+                    );
+                    break 'outer;
+                }
+            }
+            current = receiver.try_recv().ok();
+        }
+        if let Err(flush_error) = file.flush() {
+            error!("file-logger: failed to flush log file: {flush_error}");
         }
     }
     if let Err(flush_error) = file.flush() {
@@ -455,6 +467,23 @@ impl Drop for FileLogWriter {
 impl ProxyPlugin for PluginFileLogger {
     fn name(&self) -> &str {
         PLUGIN_NAME
+    }
+
+    fn effective_phases(&self) -> Option<PluginPhases> {
+        // `logging` always runs: path mode writes a JSON line to the file
+        // writer, and legacy mode (no `path`) emits `log_format` via
+        // `log::info!`. Body hooks only buffer when a writer is active AND
+        // the corresponding body flag is enabled.
+        let mut phases = PluginPhases::LOGGING;
+        if self.writer.is_some() {
+            if self.include_req_body {
+                phases = phases.union(PluginPhases::REQUEST_BODY);
+            }
+            if self.include_resp_body {
+                phases = phases.union(PluginPhases::RESPONSE_BODY);
+            }
+        }
+        Some(phases)
     }
 
     fn priority(&self) -> i32 {
@@ -582,6 +611,31 @@ fn take_body_buffer(ctx: &mut ProxyContext, key: &str) -> Option<BodyBuffer> {
 /// so a truncated body stays distinguishable from a complete max-length
 /// one. The custom pingsix `log_format` string is intentionally not embedded
 /// in the JSON line; it remains the payload of the legacy `log::info!` path.
+fn json_bool_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Typed JSON log line. Serializing this borrow-struct directly avoids
+/// building a `serde_json::Map<String, Value>` DOM (one allocation per
+/// field name and value) on every logged request.
+#[derive(Serialize)]
+struct JsonLogEntry<'a> {
+    request_method: &'a str,
+    uri: &'a str,
+    status: u16,
+    request_id: &'a str,
+    latency: u64,
+    request_time: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_body: Option<String>,
+    #[serde(skip_serializing_if = "json_bool_false")]
+    request_body_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_body: Option<String>,
+    #[serde(skip_serializing_if = "json_bool_false")]
+    response_body_truncated: bool,
+}
+
 fn render_json_entry(
     session: &mut Session,
     ctx: &mut ProxyContext,
@@ -590,80 +644,60 @@ fn render_json_entry(
     include_req_body: bool,
     include_resp_body: bool,
 ) -> String {
-    use serde_json::{Map, Number};
-
     let status = session
         .response_written()
         .map(|response| response.status.as_u16())
         .unwrap_or(0);
     let latency = u64::try_from(ctx.elapsed_ms()).unwrap_or(u64::MAX);
-
-    let mut entry: Map<String, JsonValue> = Map::new();
-    entry.insert(
-        "request_method".to_string(),
-        JsonValue::String(session.req_header().method.as_str().to_string()),
-    );
-    entry.insert(
-        "uri".to_string(),
-        JsonValue::String(session.req_header().uri.path().to_string()),
-    );
-    entry.insert(
-        "status".to_string(),
-        JsonValue::Number(Number::from(status)),
-    );
-    entry.insert(
-        "request_id".to_string(),
-        JsonValue::String(ctx.request_id().unwrap_or("").to_string()),
-    );
-    entry.insert(
-        "latency".to_string(),
-        JsonValue::Number(Number::from(latency)),
-    );
     let request_time_secs = (ctx.elapsed_ms_f64() / 1_000.0 * 1_000.0).round() / 1_000.0;
-    entry.insert(
-        "request_time".to_string(),
-        JsonValue::Number(
-            // Elapsed time is finite in practice; fail open to 0 rather than
-            // dropping the whole log line.
-            Number::from_f64(request_time_secs).unwrap_or_else(|| Number::from(0)),
-        ),
-    );
-    if include_req_body {
-        let encoded = req_body
-            .map(|body| BASE64.encode(&body.bytes))
-            .unwrap_or_default();
-        entry.insert("request_body".to_string(), JsonValue::String(encoded));
-        if req_body.is_some_and(|body| body.exceeded) {
-            entry.insert("request_body_truncated".to_string(), JsonValue::Bool(true));
-        }
-    }
-    if include_resp_body {
-        let encoded = resp_body
-            .map(|body| BASE64.encode(&body.bytes))
-            .unwrap_or_default();
-        entry.insert("response_body".to_string(), JsonValue::String(encoded));
-        if resp_body.is_some_and(|body| body.exceeded) {
-            entry.insert("response_body_truncated".to_string(), JsonValue::Bool(true));
-        }
-    }
+    // Elapsed time is finite in practice; fail open to 0 rather than
+    // dropping the whole log line (serde_json renders non-finite floats
+    // as null, which would change the field type).
+    let request_time = if request_time_secs.is_finite() {
+        request_time_secs
+    } else {
+        0.0
+    };
 
-    JsonValue::Object(entry).to_string()
+    let entry = JsonLogEntry {
+        request_method: session.req_header().method.as_str(),
+        uri: session.req_header().uri.path(),
+        status,
+        request_id: ctx.request_id().unwrap_or(""),
+        latency,
+        request_time,
+        request_body: include_req_body.then(|| {
+            req_body
+                .map(|body| BASE64.encode(&body.bytes))
+                .unwrap_or_default()
+        }),
+        request_body_truncated: include_req_body && req_body.is_some_and(|body| body.exceeded),
+        response_body: include_resp_body.then(|| {
+            resp_body
+                .map(|body| BASE64.encode(&body.bytes))
+                .unwrap_or_default()
+        }),
+        response_body_truncated: include_resp_body && resp_body.is_some_and(|body| body.exceeded),
+    };
+    serde_json::to_string(&entry).unwrap_or_default()
 }
 
-/// A log format template. Parsing is deferred to render time and shared
-/// with every other `$var` template in the gateway
-/// ([`request::render_template`]); both `$name` and `${name}` spell a
-/// variable, a bare `$` not followed by a name stays literal, and unknown
-/// variables render empty. There is no escape syntax: a `\` is an ordinary
-/// character, same as before.
+/// A log format template, compiled once at plugin construction using the
+/// shared `$var` / `${var}` template scanner ([`request::CompiledTemplate`]).
+///
+/// Both `$name` and `${name}` spell a variable, a bare `$` not followed by
+/// a name stays literal, and unknown variables render empty. There is no
+/// escape syntax: a `\` is an ordinary character.
 #[derive(Debug)]
 struct LogFormat {
-    format: String,
+    compiled: request::CompiledTemplate,
 }
 
 impl LogFormat {
     fn new(format: String) -> Self {
-        LogFormat { format }
+        LogFormat {
+            compiled: request::CompiledTemplate::new(&format, request::TemplateOptions::default()),
+        }
     }
 
     /// Renders the log format into a string, replacing variables with their values.
@@ -678,8 +712,8 @@ impl LogFormat {
         ctx: &mut ProxyContext,
         redact_query_params: &[String],
     ) -> String {
-        request::render_template(&self.format, request::TemplateOptions::default(), |name| {
-            resolve_log_var(name, session, e, ctx, redact_query_params)
+        self.compiled.render_into(|rendered, name| {
+            resolve_log_var_into(rendered, name, session, e, ctx, redact_query_params)
         })
     }
 }
@@ -687,46 +721,42 @@ impl LogFormat {
 /// Log-phase resolver for [`LogFormat`]: request-derived variables plus the
 /// log-phase-only ones (`status`, `body_bytes_sent`, `request_time`,
 /// `server_protocol`, `error`) and `var_<name>` context values.
-fn resolve_log_var(
+fn resolve_log_var_into(
+    output: &mut String,
     var: &str,
     session: &mut Session,
     e: Option<&Error>,
     ctx: &mut ProxyContext,
     redact_query_params: &[String],
-) -> String {
+) {
     use std::fmt::Write;
 
-    let mut output = String::new();
-
     if let Some(custom_var_name) = var.strip_prefix("var_") {
-        push_escaped(&mut output, ctx.get_str(custom_var_name).unwrap_or(""));
-        return output;
+        push_escaped(output, ctx.get_str(custom_var_name).unwrap_or(""));
+        return;
     }
 
     match var {
-        "request_method" => push_escaped(&mut output, session.req_header().method.as_str()),
-        "uri" => push_escaped(&mut output, session.req_header().uri.path()),
+        "request_method" => push_escaped(output, session.req_header().method.as_str()),
+        "uri" => push_escaped(output, session.req_header().uri.path()),
         "query_string" => {
             let query = session.req_header().uri.query().unwrap_or_default();
             if redact_query_params.is_empty() {
-                push_escaped(&mut output, query);
+                push_escaped(output, query);
             } else {
-                push_escaped(&mut output, &redact_query(query, redact_query_params));
+                push_escaped(output, &redact_query(query, redact_query_params));
             }
         }
-        "http_host" => push_escaped(
-            &mut output,
-            session.req_header().uri.host().unwrap_or_default(),
-        ),
+        "http_host" => push_escaped(output, session.req_header().uri.host().unwrap_or_default()),
         "request_time" => {
             let _ = write!(output, "{}", ctx.elapsed_ms());
         }
         "http_user_agent" => push_escaped(
-            &mut output,
+            output,
             request::get_req_header_value(session.req_header(), "user-agent").unwrap_or_default(),
         ),
         "http_referer" => push_escaped(
-            &mut output,
+            output,
             request::get_req_header_value(session.req_header(), "referer").unwrap_or_default(),
         ),
         "remote_addr" => {
@@ -758,19 +788,17 @@ fn resolve_log_var(
         } else {
             "http/1.1"
         }),
-        "request_id" => push_escaped(&mut output, ctx.request_id().unwrap_or("")),
+        "request_id" => push_escaped(output, ctx.request_id().unwrap_or("")),
         "body_bytes_sent" => {
             let _ = write!(output, "{}", session.body_bytes_sent());
         }
         "error" => {
             if let Some(error) = e {
-                push_escaped(&mut output, &format!("{error}"));
+                push_escaped(output, &format!("{error}"));
             }
         }
         _ => {}
     }
-
-    output
 }
 
 #[cfg(test)]
@@ -1169,7 +1197,9 @@ mod tests {
             self.permits
                 .recv()
                 .expect("permit channel stays open until the worker exits");
-            self.writes.fetch_add(1, Ordering::Relaxed);
+            // Count bytes, not write calls: `run_writer` buffers lines and
+            // flushes in large chunks, so call counts no longer track lines.
+            self.writes.fetch_add(buf.len(), Ordering::Relaxed);
             Ok(buf.len())
         }
 
@@ -1205,6 +1235,10 @@ mod tests {
         let writes = Arc::new(AtomicUsize::new(0));
         let worker_closing = Arc::clone(&closing);
         let worker_writes = Arc::clone(&writes);
+        // Close (as Drop would) before the worker starts, so the drain
+        // accounting is deterministic now that writes are buffered (the
+        // previous per-line gated writes implicitly synchronized this).
+        closing.store(true, Ordering::Release);
         let worker = thread::spawn(move || {
             run_writer(
                 GatedWriter {
@@ -1216,16 +1250,18 @@ mod tests {
             )
         });
 
-        // Close (as Drop would), then grant exactly the budget's worth of
-        // permits: the worker must flush only those lines and abandon
-        // everything still queued instead of draining the full queue.
-        closing.store(true, Ordering::Release);
+        // Grant the budget's worth of permits for the flush: the worker
+        // must flush only those lines and abandon everything still queued
+        // instead of draining the full queue.
         for _ in 0..SHUTDOWN_DRAIN_BUDGET {
             permit_sender.send(()).unwrap();
         }
 
         let abandoned = worker.join().expect("writer thread must not panic");
-        assert_eq!(writes.load(Ordering::Relaxed), SHUTDOWN_DRAIN_BUDGET);
+        let expected_bytes: usize = (0..SHUTDOWN_DRAIN_BUDGET)
+            .map(|index| format!("line-{index}").len())
+            .sum();
+        assert_eq!(writes.load(Ordering::Relaxed), expected_bytes);
         assert_eq!(abandoned, LOG_QUEUE_CAPACITY - SHUTDOWN_DRAIN_BUDGET);
     }
 
@@ -1242,5 +1278,50 @@ mod tests {
         let err = open_append_log(link.path.to_str().unwrap())
             .expect_err("symlink log path must be rejected by O_NOFOLLOW");
         assert!(err.to_string().contains("cannot open log file"), "{err}");
+    }
+
+    #[test]
+    fn effective_phases_keeps_logging_in_legacy_mode_and_gates_body_phases() {
+        // Legacy mode (no `path`): emits via `log::info!`, so LOGGING must stay
+        // active even if body flags are set, while body phases are trimmed.
+        let legacy = PluginFileLogger::build(
+            PluginConfig::try_from(serde_json::json!({
+                "include_req_body": true,
+                "include_resp_body": true
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(legacy.effective_phases(), Some(PluginPhases::LOGGING));
+
+        // Path mode without body flags: LOGGING only.
+        let log_file = TempLogPath::new("effective_phases_path");
+        let path_only = PluginFileLogger::build(
+            PluginConfig::try_from(serde_json::json!({
+                "path": log_file.path.to_str().unwrap()
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(path_only.effective_phases(), Some(PluginPhases::LOGGING));
+
+        // Path mode with both body flags: LOGGING | REQUEST_BODY | RESPONSE_BODY.
+        let with_bodies = PluginFileLogger::build(
+            PluginConfig::try_from(serde_json::json!({
+                "path": log_file.path.to_str().unwrap(),
+                "include_req_body": true,
+                "include_resp_body": true
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            with_bodies.effective_phases(),
+            Some(
+                PluginPhases::LOGGING
+                    .union(PluginPhases::REQUEST_BODY)
+                    .union(PluginPhases::RESPONSE_BODY)
+            )
+        );
     }
 }
