@@ -53,6 +53,15 @@ macro_rules! with_lb {
     };
 }
 
+/// Whether `backend` is one a retry must skip (already failed this request).
+fn is_excluded_backend(backend: &Backend, excluded: &[std::net::SocketAddr]) -> bool {
+    !excluded.is_empty()
+        && backend
+            .addr
+            .as_inet()
+            .is_some_and(|addr| excluded.contains(addr))
+}
+
 /// Proxy load balancer.
 ///
 /// Manages the load balancing of requests to upstream servers.
@@ -494,24 +503,56 @@ impl ProxyUpstream {
         with_lb!(&self.lb, |lb| lb.upstreams.clone())
     }
 
+    /// Iteration budget for one Pingora selection pass. Derived from the
+    /// live backend count so upstreams with more than
+    /// [`MAX_LB_ITERATIONS`] nodes still scan every candidate instead of
+    /// silently falling through to the health-ignoring fallback.
+    fn lb_iterations(&self) -> usize {
+        let count = with_lb!(&self.lb, |lb| lb.upstreams.backends().get_backend().len());
+        count.max(MAX_LB_ITERATIONS)
+    }
+
+    #[cfg(test)]
     fn select_with_passive(&self, key: &[u8]) -> Option<Backend> {
+        self.select_with_passive_excluding(key, &[])
+    }
+
+    fn select_with_passive_excluding(
+        &self,
+        key: &[u8],
+        excluded: &[std::net::SocketAddr],
+    ) -> Option<Backend> {
+        let iterations = self.lb_iterations();
         // Without passive checking the probe/cooldown machinery is inert:
         // selection is exactly the ready-only pass plus the all-unready
         // fallback, with no need to stamp `Instant::now()` per request.
         if self.passive.is_none() {
             let picked = with_lb!(&self.lb, |lb| {
-                lb.upstreams
-                    .select_with(key, MAX_LB_ITERATIONS, |_, ready| ready)
+                lb.upstreams.select_with(key, iterations, |backend, ready| {
+                    ready && !is_excluded_backend(backend, excluded)
+                })
             });
             if picked.is_some() {
                 return picked;
             }
             return with_lb!(&self.lb, |lb| lb.select(key));
         }
-        self.select_with_passive_at(key, Instant::now())
+        self.select_with_passive_at_excluding(key, Instant::now(), excluded, iterations)
     }
 
+    #[cfg(test)]
     fn select_with_passive_at(&self, key: &[u8], now: Instant) -> Option<Backend> {
+        let iterations = self.lb_iterations();
+        self.select_with_passive_at_excluding(key, now, &[], iterations)
+    }
+
+    fn select_with_passive_at_excluding(
+        &self,
+        key: &[u8],
+        now: Instant,
+        excluded: &[std::net::SocketAddr],
+        iterations: usize,
+    ) -> Option<Backend> {
         // 1. Regular pass: pick any non-tripped ready backend, or admit a
         //    single-flight half-open probe for a tripped backend whose
         //    cooldown has elapsed so tripped nodes can recover even while
@@ -522,10 +563,9 @@ impl ProxyUpstream {
                 .is_none_or(|passive| passive.is_selectable_or_cooldown_probe(backend, now))
         };
         if let Some(backend) = with_lb!(&self.lb, |lb| {
-            lb.upstreams
-                .select_with(key, MAX_LB_ITERATIONS, |backend, ready| {
-                    ready && regular_or_probe(backend)
-                })
+            lb.upstreams.select_with(key, iterations, |backend, ready| {
+                ready && !is_excluded_backend(backend, excluded) && regular_or_probe(backend)
+            })
         }) {
             return Some(backend);
         }
@@ -539,14 +579,14 @@ impl ProxyUpstream {
             .is_some_and(|passive| passive.has_tripped())
         {
             if let Some(backend) = with_lb!(&self.lb, |lb| {
-                lb.upstreams
-                    .select_with(key, MAX_LB_ITERATIONS, |backend, ready| {
-                        ready
-                            && self
-                                .passive
-                                .as_ref()
-                                .is_some_and(|passive| passive.take_probe(backend, now))
-                    })
+                lb.upstreams.select_with(key, iterations, |backend, ready| {
+                    ready
+                        && !is_excluded_backend(backend, excluded)
+                        && self
+                            .passive
+                            .as_ref()
+                            .is_some_and(|passive| passive.take_probe(backend, now))
+                })
             }) {
                 return Some(backend);
             }
@@ -593,7 +633,18 @@ impl ProxyUpstream {
     /// Hash key for the session-aware selection algorithms.
     fn hash_key<'a>(&self, session: &'a mut Session) -> Cow<'a, str> {
         let key = request_selector_key(session, &self.inner.hash_on, self.inner.key.as_str());
-        log::debug!("proxy lb key: {key}");
+        // The key may derive from a cookie/header credential: log only a
+        // short digest and length, never the raw value.
+        {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            key.hash(&mut hasher);
+            log::debug!(
+                "proxy lb key: len={} digest={:x}",
+                key.len(),
+                hasher.finish()
+            );
+        }
         key
     }
 }
@@ -601,11 +652,19 @@ impl ProxyUpstream {
 // Implementation of UpstreamSelector trait for decoupling from core module
 impl UpstreamSelector for ProxyUpstream {
     fn select_backend(&self, session: &mut Session) -> Option<Backend> {
+        self.select_backend_excluding(session, &[])
+    }
+
+    fn select_backend_excluding(
+        &self,
+        session: &mut Session,
+        excluded: &[std::net::SocketAddr],
+    ) -> Option<Backend> {
         let key = match &self.lb {
             SelectionLB::RoundRobin(_) | SelectionLB::Random(_) => Cow::Borrowed(""),
             SelectionLB::Fnv(_) | SelectionLB::Ketama(_) => self.hash_key(session),
         };
-        let mut backend = self.select_with_passive(key.as_bytes());
+        let mut backend = self.select_with_passive_excluding(key.as_bytes(), excluded);
 
         if let Some(backend) = backend.as_mut() {
             if let Some(peer) = backend.ext.get_mut::<HttpPeer>() {
@@ -705,7 +764,13 @@ where
 {
     /// Select a backend honouring node priority, then health.
     fn select(&self, key: &[u8]) -> Option<Backend> {
-        selection::select_backend(&self.upstreams, key, MAX_LB_ITERATIONS)
+        let iterations = self
+            .upstreams
+            .backends()
+            .get_backend()
+            .len()
+            .max(MAX_LB_ITERATIONS);
+        selection::select_backend(&self.upstreams, key, iterations)
     }
 
     fn from_prepared(
@@ -971,6 +1036,126 @@ mod tests {
             tls: None,
             keepalive_pool: None,
         }
+    }
+
+    #[test]
+    fn retry_selection_excludes_failed_backend_and_falls_back_when_all_excluded() {
+        let mut upstream = sample_upstream("retry-excl", None);
+        upstream.nodes = Nodes::from_map(HashMap::from([
+            ("127.0.0.1:18081".to_string(), 1),
+            ("127.0.0.1:18082".to_string(), 1),
+        ]));
+        let built = ProxyUpstream::build_static(upstream).unwrap();
+        let failed: std::net::SocketAddr = "127.0.0.1:18081".parse().unwrap();
+        for _ in 0..8 {
+            let backend = built
+                .select_with_passive_excluding(b"", &[failed])
+                .expect("a non-excluded backend must be selectable");
+            assert_eq!(
+                backend.addr.as_inet().copied(),
+                Some("127.0.0.1:18082".parse().unwrap()),
+                "failed backend must never be re-picked on retry"
+            );
+        }
+        // Excluding every backend falls back to a normal pick (single-node
+        // upstreams must still be retryable) rather than failing selection.
+        let all: Vec<std::net::SocketAddr> = ["127.0.0.1:18081", "127.0.0.1:18082"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert!(built.select_with_passive_excluding(b"", &all).is_some());
+    }
+
+    #[test]
+    fn retry_selection_excludes_failed_backend_for_hash_load_balancers() {
+        for algo in [SelectionType::Fnv, SelectionType::Ketama] {
+            let mut upstream = sample_upstream("retry-hash", None);
+            upstream.r#type = algo;
+            upstream.nodes = Nodes::from_map(HashMap::from([
+                ("127.0.0.1:18081".to_string(), 1),
+                ("127.0.0.1:18082".to_string(), 1),
+            ]));
+            let built = ProxyUpstream::build_static(upstream).unwrap();
+            let key = b"sticky-user-session-42";
+            let first = built
+                .select_with_passive_excluding(key, &[])
+                .expect("initial pick");
+            let failed = *first.addr.as_inet().unwrap();
+            let retry = built
+                .select_with_passive_excluding(key, &[failed])
+                .expect("retry pick");
+            assert_ne!(
+                retry.addr.as_inet().copied(),
+                Some(failed),
+                "hash retry with the same key must avoid the failed backend"
+            );
+        }
+    }
+
+    #[test]
+    fn excluded_tripped_backend_does_not_consume_half_open_probe_lease() {
+        let mut upstream = sample_upstream("retry-probe-lease", None);
+        upstream.nodes = Nodes::from_map(HashMap::from([
+            ("127.0.0.1:18081".to_string(), 1),
+            ("127.0.0.1:18082".to_string(), 1),
+        ]));
+        upstream.checks = Some(config::HealthCheck {
+            active: None,
+            passive: Some(config::PassiveCheck {
+                healthy: config::PassiveHealthy {
+                    http_statuses: vec![200],
+                    successes: 1,
+                },
+                unhealthy: config::PassiveUnhealthy {
+                    http_statuses: vec![502],
+                    http_failures: 1,
+                    tcp_failures: 0,
+                    timeouts: 0,
+                },
+            }),
+        });
+        let built = ProxyUpstream::build_static(upstream).unwrap();
+        let b1 = Backend::new("127.0.0.1:18081").unwrap();
+        let b1_addr: std::net::SocketAddr = "127.0.0.1:18081".parse().unwrap();
+        let t0 = Instant::now();
+
+        // Trip b1, then advance past cooldown so b1 is eligible for a single-flight probe.
+        built
+            .passive
+            .as_ref()
+            .unwrap()
+            .observe_at(&b1, PassiveOutcome::Http(502), t0);
+        let after_cooldown = t0 + PROBE_COOLDOWN + Duration::from_secs(1);
+
+        // Retry excludes b1: must pick b2 AND must NOT reserve b1's probe lease.
+        let picked = built
+            .select_with_passive_at_excluding(
+                b"",
+                after_cooldown,
+                &[b1_addr],
+                built.lb_iterations(),
+            )
+            .expect("b2 must be picked");
+        assert_ne!(picked.addr.as_inet().copied(), Some(b1_addr));
+
+        // A subsequent request excluding b2 (so only b1 remains) must still be
+        // able to claim b1's half-open probe lease.
+        let b2_addr: std::net::SocketAddr = "127.0.0.1:18082".parse().unwrap();
+        let probe = built
+            .select_with_passive_at_excluding(
+                b"",
+                after_cooldown,
+                &[b2_addr],
+                built.lb_iterations(),
+            )
+            .expect("b1 probe must still be available");
+        assert_eq!(probe.addr.as_inet().copied(), Some(b1_addr));
+        let passive = built.passive.as_ref().unwrap();
+        let entry = passive.counters.get(&selection::backend_id(&b1)).unwrap();
+        assert!(
+            entry.probe_lease.is_some(),
+            "probe lease should only be taken when b1 is actually selected"
+        );
     }
 
     #[test]

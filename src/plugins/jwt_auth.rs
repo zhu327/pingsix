@@ -293,6 +293,11 @@ fn build_validation(config: &PluginConfig) -> Validation {
     for claim in &config.required_claims {
         validation.required_spec_claims.insert(claim.clone());
     }
+    // Not-before is verified by default: `jsonwebtoken` only checks `nbf`
+    // when `validate_nbf` is set, and leaving the library default (off)
+    // would accept future-dated tokens that carry a valid signature.
+    // Tokens without an `nbf` claim still pass, so this is compatible.
+    validation.validate_nbf = true;
     // APISIX `claims_to_verify`: `Some` non-empty makes those claims required as
     // well; listing `nbf` also turns on value verification (jsonwebtoken only
     // checks the not-before time when `validate_nbf` is set — a required-but-
@@ -781,8 +786,9 @@ MCowBQYDK2VwAyEAV5mabaUY4PG3Q9hEDDzWBvPdl0bMu+Q16CzssxT1VBA=\n-----END PUBLIC KE
 
     #[test]
     fn claims_to_verify_nbf_also_checks_the_value() {
-        // APISIX `claims_to_verify` verifies the claim, not just its presence:
-        // a future-dated `nbf` must be rejected when (and only when) listed.
+        // The nbf value is always verified: a future-dated `nbf` must be
+        // rejected whether or not `nbf` is listed in claims_to_verify
+        // (listing it additionally makes the claim required).
         let future_nbf = plain_claims_with_nbf(now_secs() + 3600);
 
         let mut cfg = base_config();
@@ -800,12 +806,12 @@ MCowBQYDK2VwAyEAV5mabaUY4PG3Q9hEDDzWBvPdl0bMu+Q16CzssxT1VBA=\n-----END PUBLIC KE
             err.kind()
         );
 
-        // Not listed: jsonwebtoken defaults leave nbf unvalidated.
+        // Not listed: nbf is still value-checked by default.
         let default_validation = build_validation(&base_config());
-        assert!(!default_validation.validate_nbf);
+        assert!(default_validation.validate_nbf);
         assert!(
-            decode::<Claims>(&token, &decoding_key(), &default_validation).is_ok(),
-            "nbf is ignored unless listed in claims_to_verify"
+            decode::<Claims>(&token, &decoding_key(), &default_validation).is_err(),
+            "future-dated nbf must be rejected by default"
         );
     }
 

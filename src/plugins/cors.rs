@@ -204,7 +204,12 @@ impl PluginConfig {
     fn validate_headers(headers: &str) -> Result<(), ValidationError> {
         if headers != "*" && headers != "**" {
             for header in headers.split(',').map(str::trim) {
-                if !header.chars().all(|c| c.is_alphanumeric() || c == '-') {
+                // Underscore is a valid HTTP token character and common in
+                // custom header names (e.g. `X_Custom_Header`).
+                if !header
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+                {
                     return Err(ValidationError::new("invalid header name"));
                 }
             }
@@ -396,19 +401,21 @@ pub struct PluginCors {
 
 impl PluginCors {
     fn apply_cors_headers(&self, session: &mut Session, resp: &mut ResponseHeader) -> Result<()> {
-        let origin = request::get_req_header_value(session.req_header(), header::ORIGIN.as_str())
-            .map(|s| s.to_string());
-
-        if let Some(origin) = &origin {
-            if self.config.is_origin_allowed(origin) {
-                self.apply_cors_headers_with_origin(session, resp, origin)?;
-            }
+        // Borrow the Origin for the allow check instead of allocating a
+        // `String` copy per response; the borrow ends before the `&mut
+        // Session` calls below, and each later stage re-reads the header.
+        let origin_allowed =
+            request::get_req_header_value(session.req_header(), header::ORIGIN.as_str())
+                .is_some_and(|origin| self.config.is_origin_allowed(origin));
+        if origin_allowed {
+            self.apply_cors_headers_with_origin(session, resp)?;
         }
         // `Timing-Allow-Origin` is computed from the raw Origin independently
         // of the CORS allow outcome — APISIX emits it in header_filter for
         // every response, and a browser needs it even when the origin is not
         // allowed to read CORS-protected resources.
-        self.apply_timing_allow_origin(resp, origin.as_deref())
+        let origin = request::get_req_header_value(session.req_header(), header::ORIGIN.as_str());
+        self.apply_timing_allow_origin(resp, origin)
     }
 
     fn apply_timing_allow_origin(
@@ -426,8 +433,11 @@ impl PluginCors {
         &self,
         session: &mut Session,
         resp: &mut ResponseHeader,
-        origin: &str,
     ) -> Result<()> {
+        // Re-read Origin here (borrowed) rather than receiving an owned copy
+        // from callers that must also pass `&mut Session`.
+        let origin = request::get_req_header_value(session.req_header(), header::ORIGIN.as_str())
+            .unwrap_or_default();
         // Without credentials and without regex matching, "*" may be returned
         // literally; otherwise reflect Origin (with Vary: Origin).
         let reflecting_origin = if !self.config.allow_credential
@@ -484,30 +494,34 @@ impl PluginCors {
     }
 
     fn handle_options_request(&self, session: &mut Session) -> Result<Option<ResponseHeader>> {
-        let req = session.req_header();
-        let Some(requested_method) =
-            request::get_req_header_value(req, header::ACCESS_CONTROL_REQUEST_METHOD.as_str())
-        else {
-            // An OPTIONS request without this header is ordinary application traffic.
-            return Ok(None);
+        // Scope the `&RequestHeader` borrow to the allow decision so the
+        // Origin never needs an owned copy for the `&mut Session` calls
+        // below (each stage re-reads the header instead).
+        let allowed = {
+            let req = session.req_header();
+            let Some(requested_method) =
+                request::get_req_header_value(req, header::ACCESS_CONTROL_REQUEST_METHOD.as_str())
+            else {
+                // An OPTIONS request without this header is ordinary application traffic.
+                return Ok(None);
+            };
+            request::get_req_header_value(req, header::ORIGIN.as_str())
+                .is_some_and(|origin| self.config.is_origin_allowed(origin))
+                && method_is_allowed(&self.config.allow_methods, requested_method)
+                && request::get_req_header_value(
+                    req,
+                    header::ACCESS_CONTROL_REQUEST_HEADERS.as_str(),
+                )
+                .is_none_or(|headers| headers_are_allowed(&self.config.allow_headers, headers))
         };
-        let origin =
-            request::get_req_header_value(req, header::ORIGIN.as_str()).map(str::to_string);
-        let allowed = origin
-            .as_deref()
-            .is_some_and(|origin| self.config.is_origin_allowed(origin))
-            && method_is_allowed(&self.config.allow_methods, requested_method)
-            && request::get_req_header_value(req, header::ACCESS_CONTROL_REQUEST_HEADERS.as_str())
-                .is_none_or(|headers| headers_are_allowed(&self.config.allow_headers, headers));
         if !allowed {
             return Ok(Some(ResponseHeader::build(StatusCode::FORBIDDEN, None)?));
         }
-        // `allowed` is true only when origin is Some and allowed.
-        let origin = origin.expect("allowed implies origin is Some");
         let mut resp = ResponseHeader::build(StatusCode::NO_CONTENT, None)?;
-        self.apply_cors_headers_with_origin(session, &mut resp, &origin)?;
+        self.apply_cors_headers_with_origin(session, &mut resp)?;
         // APISIX's header_filter runs for preflight responses too.
-        self.apply_timing_allow_origin(&mut resp, Some(&origin))?;
+        let origin = request::get_req_header_value(session.req_header(), header::ORIGIN.as_str());
+        self.apply_timing_allow_origin(&mut resp, origin)?;
         Ok(Some(resp))
     }
 }
@@ -524,9 +538,13 @@ impl ProxyPlugin for PluginCors {
     async fn request_filter(
         &self,
         session: &mut Session,
-        _ctx: &mut ProxyContext,
+        ctx: &mut ProxyContext,
     ) -> Result<FilterVerdict> {
-        if session.req_header().method == Method::OPTIONS {
+        // Preflight short-circuiting only applies once route matching (or
+        // `match_preflight` fallback) bound a route that allows the requested
+        // method; otherwise a global CORS rule would answer 204 for unknown
+        // paths or disallowed methods before the 404 exit runs.
+        if ctx.route.is_some() && session.req_header().method == Method::OPTIONS {
             if let Some(resp) = self.handle_options_request(session)? {
                 // The preflight answer is bodyless; `headers` carry the full
                 // CORS header set built by the shared helpers.
@@ -994,6 +1012,30 @@ mod tests {
         // An empty metadata list is accepted for schema compatibility.
         assert!(
             PluginConfig::try_from(serde_json::json!({ "allow_origins_by_metadata": [] })).is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn global_cors_does_not_answer_preflight_when_no_route_matched() {
+        use crate::utils::testing::session_from_request;
+
+        let plugin = create_cors_plugin(
+            serde_json::json!({
+                "allow_origins": "**",
+                "allow_methods": "**",
+                "allow_headers": "**"
+            }),
+            &crate::config::EffectiveDefaults::default(),
+        )
+        .unwrap();
+        let raw = "OPTIONS /does-not-exist HTTP/1.1\r\nHost: example.com\r\nOrigin: https://app.example\r\nAccess-Control-Request-Method: DELETE\r\n\r\n";
+        let mut session = session_from_request(raw).await;
+        let mut ctx = ProxyContext::default();
+        assert!(ctx.route.is_none());
+        let verdict = plugin.request_filter(&mut session, &mut ctx).await.unwrap();
+        assert!(
+            matches!(verdict, FilterVerdict::Continue),
+            "unmatched route preflight must fall through to 404 instead of returning 204"
         );
     }
 }

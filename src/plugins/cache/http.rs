@@ -18,7 +18,7 @@ use pingora_proxy::Session;
 
 use crate::{
     core::ProxyContext,
-    plugins::cache::{should_bypass_authenticated_request, CacheSettings, CTX_KEY_CACHE_SETTINGS},
+    plugins::cache::{ctx_cache_settings, should_bypass_authenticated_request, CacheSettings},
     utils::request::{
         get_query_value, get_req_header_value, get_request_host, render_apisix_template,
     },
@@ -121,18 +121,6 @@ pub(crate) fn credential_cache_key_component(req: &RequestHeader) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Cache-key entries that already carry the request identity. When one of
-/// these is present in the explicit `cache_key`, consumer isolation is a
-/// no-op: the operator has opted into their own identity scheme (mirrors
-/// APISIX `IDENTITY_VARS`; only `$http_authorization` renders in pingsix).
-const IDENTITY_CACHE_KEY_VARS: [&str; 1] = ["$http_authorization"];
-
-fn cache_key_has_identity(templates: &[String]) -> bool {
-    templates
-        .iter()
-        .any(|template| IDENTITY_CACHE_KEY_VARS.contains(&template.as_str()))
-}
-
 /// Cache-key component isolating consumers when authenticated responses are
 /// cached: combines the digest of the ORIGINAL standard credential headers
 /// (captured in `early_request_filter`, before any plugin can strip them)
@@ -196,31 +184,10 @@ pub(crate) fn should_enable_request_cache(
 }
 
 pub(crate) fn cache_key(session: &Session, ctx: &ProxyContext) -> CacheKey {
-    let req = session.req_header();
-    let settings = ctx.get::<Arc<CacheSettings>>(CTX_KEY_CACHE_SETTINGS);
+    use std::fmt::Write as _;
 
-    // APISIX `cache_key` templates win over pingsix's legacy
-    // `METHOD host uri` primary key.
-    let primary = match settings.and_then(|s| s.cache_key.as_ref()) {
-        Some(templates) if !templates.is_empty() => templates
-            .iter()
-            .map(|template| render_cache_key_template(req, template))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => {
-            let host = req
-                .headers
-                .get(http::header::HOST)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            format!(
-                "{} {} {}",
-                cache_key_method(req.method.as_str()),
-                host,
-                req.uri
-            )
-        }
-    };
+    let req = session.req_header();
+    let settings = ctx_cache_settings(ctx);
 
     let route_fp = ctx
         .route
@@ -246,21 +213,68 @@ pub(crate) fn cache_key(session: &Session, ctx: &ProxyContext) -> CacheKey {
     } else {
         "http"
     };
-    let mut namespace = format!("rf={route_fp:x}|c={policy_fp:x}|u={upstream_key:x}|sch={scheme}");
-    if settings.is_some_and(|s| {
-        s.cache_authenticated_requests
-            && s.consumer_isolation
-            && !s
-                .cache_key
-                .as_ref()
-                .is_some_and(|templates| cache_key_has_identity(templates))
-    }) {
-        namespace.push_str(&format!("|cc={}", consumer_isolation_component(ctx)));
+
+    // Render namespace + framing + primary into a single allocation. This
+    // previously built the primary and namespace as separate `format!`
+    // strings and then a third concatenated copy. The `'\n'` framing
+    // separator must match `cache_key_from_parts` (pinned by its test).
+    let mut key = String::with_capacity(96 + req.uri.path().len());
+    let _ = write!(
+        key,
+        "rf={route_fp:x}|c={policy_fp:x}|u={upstream_key:x}|sch={scheme}"
+    );
+    // Consumer isolation is never skipped based on the `cache_key` template
+    // text: a `$http_authorization` template renders from the live request
+    // headers at cache-key time, after auth plugins may have stripped the
+    // credential (hide_credentials) or never carried it in Authorization
+    // at all (key-auth's `apikey` header), which would silently share one
+    // bucket across consumers. Including `cc=` only costs key entropy.
+    if settings.is_some_and(|s| s.cache_authenticated_requests && s.consumer_isolation) {
+        let _ = write!(key, "|cc={}", consumer_isolation_component(ctx));
     }
-    // pingora 0.9 removed the `namespace` parameter: only `primary` is hashed.
-    // Concatenating the former namespace and primary bytes preserves the legacy
-    // hash, so cached entries stay addressable across the upgrade.
-    CacheKey::new(format!("{namespace}{primary}"), "")
+    key.push('\n');
+
+    // APISIX `cache_key` templates win over pingsix's legacy
+    // `METHOD host uri` primary key.
+    match settings.and_then(|s| s.cache_key.as_ref()) {
+        Some(templates) if !templates.is_empty() => {
+            for (index, template) in templates.iter().enumerate() {
+                if index > 0 {
+                    key.push('\n');
+                }
+                key.push_str(&render_cache_key_template(req, template));
+            }
+        }
+        _ => {
+            let host = req
+                .headers
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let _ = write!(
+                key,
+                "{} {} {}",
+                cache_key_method(req.method.as_str()),
+                host,
+                req.uri
+            );
+        }
+    }
+    CacheKey::new(key, "")
+}
+
+/// Frame namespace and primary unambiguously before hashing: without a
+/// separator, `sch=http` + `spoof.example` and `sch=https` + `poof.example`
+/// hash identically, letting one scheme poison the other's cache entries.
+/// Pingora 0.9 removed the separate namespace parameter, so framing is
+/// the caller's job. Existing cache entries are invalidated by the new
+/// framing (acceptable for an ephemeral cache).
+///
+/// Test-only now: the production path frames inline while rendering into
+/// its single allocation; this helper pins the exact framing format.
+#[cfg(test)]
+fn cache_key_from_parts(namespace: String, primary: String) -> CacheKey {
+    CacheKey::new(format!("{namespace}\n{primary}"), "")
 }
 
 pub(crate) fn cache_vary(
@@ -268,19 +282,34 @@ pub(crate) fn cache_vary(
     ctx: &ProxyContext,
     req: &RequestHeader,
 ) -> Option<HashBinary> {
-    let settings = ctx.get::<Arc<CacheSettings>>(CTX_KEY_CACHE_SETTINGS)?;
+    let settings = ctx_cache_settings(ctx)?;
     if response_has_vary_star(meta.headers()) {
         return None;
     }
-    let mut headers: Vec<String> = meta
+    // Normalize to lowercase for VarianceBuilder (which hashes field names
+    // case-sensitively) while borrowing already-lowercase tokens (including
+    // pre-normalized `settings.vary`) without allocation.
+    let mut headers: Vec<std::borrow::Cow<'_, str>> = meta
         .headers()
         .get_all(VARY)
         .iter()
         .flat_map(|v| v.to_str().unwrap_or("").split(','))
-        .map(|v| v.trim().to_ascii_lowercase())
+        .map(str::trim)
         .filter(|v| !v.is_empty())
+        .map(|v| {
+            if v.bytes().any(|b| b.is_ascii_uppercase()) {
+                std::borrow::Cow::Owned(v.to_ascii_lowercase())
+            } else {
+                std::borrow::Cow::Borrowed(v)
+            }
+        })
         .collect();
-    headers.extend(settings.vary.iter().cloned());
+    headers.extend(
+        settings
+            .vary
+            .iter()
+            .map(|v| std::borrow::Cow::Borrowed(v.as_str())),
+    );
     if headers.is_empty() {
         return None;
     }
@@ -288,6 +317,7 @@ pub(crate) fn cache_vary(
     headers.dedup();
     let mut key = VarianceBuilder::new();
     for name in &headers {
+        let name = name.as_ref();
         let mut values = req.headers.get_all(name).iter();
         if let Some(first) = values.next() {
             key.add_value(name, first.as_bytes());
@@ -305,14 +335,10 @@ pub(crate) fn response_cacheability(
     resp: &ResponseHeader,
     ctx: &ProxyContext,
 ) -> Result<RespCacheable> {
-    let Some(settings) = ctx.get::<Arc<CacheSettings>>(CTX_KEY_CACHE_SETTINGS) else {
+    let Some(settings) = ctx_cache_settings(ctx) else {
         return Ok(RespCacheable::Uncacheable(NoCacheReason::NeverEnabled));
     };
-    if ctx
-        .get::<bool>(&settings.no_cache_flag_key)
-        .copied()
-        .unwrap_or(false)
-    {
+    if ctx.cache_no_cache {
         return Ok(RespCacheable::Uncacheable(NoCacheReason::OriginNotCache));
     }
     if should_bypass_authenticated_request(settings, ctx)
@@ -648,7 +674,6 @@ mod tests {
             cache_key: None,
             cache_bypass: Arc::new(vec![]),
             no_cache: Arc::new(vec![]),
-            no_cache_flag_key: "test-flag".to_string(),
             cache_control,
             consumer_isolation: true,
             policy_fingerprint: 0,
@@ -760,24 +785,49 @@ mod tests {
     }
 
     #[test]
-    fn explicit_cache_key_with_identity_var_skips_consumer_isolation() {
-        // Mirrors APISIX: an operator-supplied cache_key that already carries
-        // the request identity opts out of consumer isolation.
-        assert!(cache_key_has_identity(&[
-            "$host".to_string(),
-            "$http_authorization".to_string()
-        ]));
-        assert!(cache_key_has_identity(&[
-            "$http_authorization".to_string(),
-            "$uri".to_string()
-        ]));
-        assert!(!cache_key_has_identity(&[
-            "$host".to_string(),
-            "$request_uri".to_string()
-        ]));
-        // Vars pingsix cannot render do NOT count as identity: they render
-        // empty, so isolation must stay on.
-        assert!(!cache_key_has_identity(&["$consumer_name".to_string()]));
+    fn cache_key_parts_are_framed_with_separator() {
+        // Without framing, sch=http + spoof.example and sch=https +
+        // poof.example concatenate to the same string and collide.
+        let a = cache_key_from_parts("rf=1|sch=http".into(), "spoof.example".into());
+        let b = cache_key_from_parts("rf=1|sch=https".into(), "poof.example".into());
+        assert_ne!(a.primary_key_str(), b.primary_key_str());
+        assert_eq!(a.primary_key_str(), Some("rf=1|sch=http\nspoof.example"));
+    }
+
+    #[tokio::test]
+    async fn identity_template_does_not_disable_consumer_isolation() {
+        // Regression: cache_key ["$http_authorization"] used to skip the
+        // cc= isolation component, but the template renders after auth
+        // plugins may strip Authorization, collapsing every consumer into
+        // one bucket. Isolation must apply regardless of the template.
+        use crate::plugins::cache::set_ctx_cache_settings;
+        use crate::utils::testing::{http_get_wire, session_from_request};
+
+        let mut settings = (*minimal_settings(None)).clone();
+        settings.cache_authenticated_requests = true;
+        settings.consumer_isolation = true;
+        settings.cache_key = Some(Arc::new(vec!["$http_authorization".to_string()]));
+        let settings = Arc::new(settings);
+
+        // Request after hide_credentials stripped Authorization.
+        let session = session_from_request(&http_get_wire("/api/users", &[])).await;
+
+        let mut ctx_a = ProxyContext::default();
+        set_ctx_cache_settings(&mut ctx_a, settings.clone());
+        ctx_a.note_request_credential("key-a");
+        let mut ctx_b = ProxyContext::default();
+        set_ctx_cache_settings(&mut ctx_b, settings.clone());
+        ctx_b.note_request_credential("key-b");
+
+        let key_a = cache_key(&session, &ctx_a);
+        let key_b = cache_key(&session, &ctx_b);
+        assert_ne!(
+            key_a.primary_key_str(),
+            key_b.primary_key_str(),
+            "different credentials must not share a cache bucket when isolation is on"
+        );
+        let key_a_again = cache_key(&session, &ctx_a);
+        assert_eq!(key_a.primary_key_str(), key_a_again.primary_key_str());
     }
 
     #[test]
@@ -802,13 +852,46 @@ mod tests {
         req2.append_header("x-custom", "c").unwrap();
 
         let mut ctx = ProxyContext::default();
-        ctx.set(CTX_KEY_CACHE_SETTINGS, minimal_settings(None));
+        crate::plugins::cache::set_ctx_cache_settings(&mut ctx, minimal_settings(None));
         let v1 = cache_vary(&meta, &ctx, &req1);
         let v2 = cache_vary(&meta, &ctx, &req2);
         assert!(v1.is_some());
         assert_ne!(
             v1, v2,
             "second value of a repeated Vary header must affect the variance hash"
+        );
+    }
+
+    #[test]
+    fn vary_header_names_are_case_insensitive() {
+        let make_meta = |vary_value: &str| {
+            let mut resp = ResponseHeader::build(200, None).unwrap();
+            resp.insert_header("cache-control", "public, max-age=60")
+                .unwrap();
+            resp.insert_header("vary", vary_value).unwrap();
+            let control = CacheControl::from_resp_headers(&resp);
+            let RespCacheable::Cacheable(meta) =
+                resp_cacheable(control.as_ref(), resp, false, &CACHE_DEFAULT)
+            else {
+                panic!("response should be cacheable");
+            };
+            meta
+        };
+
+        let mut req = test_request();
+        req.insert_header("accept-encoding", "gzip").unwrap();
+
+        let mut settings = (*minimal_settings(None)).clone();
+        settings.vary = Arc::new(vec!["accept-encoding".to_string()]);
+        let mut ctx = ProxyContext::default();
+        crate::plugins::cache::set_ctx_cache_settings(&mut ctx, Arc::new(settings));
+
+        let v_upper = cache_vary(&make_meta("Accept-Encoding"), &ctx, &req);
+        let v_lower = cache_vary(&make_meta("accept-encoding"), &ctx, &req);
+        assert!(v_upper.is_some());
+        assert_eq!(
+            v_upper, v_lower,
+            "Vary header names must hash identically regardless of case"
         );
     }
 }

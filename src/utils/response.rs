@@ -190,7 +190,7 @@ pub(crate) async fn send_exit_response(
     use pingora_error::ErrorType;
 
     let resolved = resolve_exit_response(
-        ctx.pipeline.exit_transform(),
+        ctx.compiled_pipeline().exit_transform(),
         status,
         body,
         content_type,

@@ -9,8 +9,9 @@ use pingora_proxy::Session;
 use crate::{
     config::{self, Identifiable},
     core::{
-        sort_plugins_by_priority_desc, ErrorContext, PluginEntry, ProxyError, ProxyPluginExecutor,
-        ProxyResult, RouteContext, RouteLabels, UpstreamSelection, UpstreamSelector,
+        sort_plugins_by_priority_desc, CompiledPluginPipeline, ErrorContext, PluginEntry,
+        ProxyError, ProxyPluginExecutor, ProxyResult, RouteContext, RouteLabels, UpstreamSelection,
+        UpstreamSelector,
     },
     plugins::{build_plugin_with_upstreams, cors},
     utils::request::get_request_host,
@@ -87,8 +88,17 @@ fn merge_route_and_service_plugins(
     merged
 }
 
-/// Type alias for route match result: (params, route)
-pub type RouteMatchResult = Option<(Vec<(String, String)>, Arc<ProxyRoute>)>;
+/// A matched route together with the snapshot-scoped plugin pipeline
+/// precompiled for it at matcher build time (global rules + this route's
+/// executor). The request path clones the two `Arc`s instead of rebuilding
+/// the pipeline composition per request.
+pub struct MatchedRoute {
+    pub route: Arc<ProxyRoute>,
+    pub pipeline: Arc<CompiledPluginPipeline>,
+}
+
+/// Type alias for route match result: (params, matched route)
+pub type RouteMatchResult = Option<(Vec<(String, String)>, Arc<MatchedRoute>)>;
 
 /// Proxy route with all service and upstream dependencies bound at build time.
 pub struct ProxyRoute {
@@ -305,27 +315,37 @@ impl RouteContext for ProxyRoute {
         self.inner.enable_websocket
     }
 
-    fn select_upstream(&self, session: &mut Session) -> ProxyResult<UpstreamSelection> {
+    fn select_upstream(
+        &self,
+        session: &mut Session,
+        excluded: &[std::net::SocketAddr],
+    ) -> ProxyResult<UpstreamSelection> {
         let upstream = self.resolve_upstream().ok_or_else(|| {
             ProxyError::UpstreamSelection(
                 "Failed to retrieve upstream configuration for route".to_string(),
             )
         })?;
 
-        let mut backend = upstream.select_backend(session).ok_or_else(|| {
-            ProxyError::UpstreamSelection(format!(
-                "No healthy backend available for route '{}'",
-                self.inner.id
-            ))
-        })?;
-        let peer = backend.ext.get_mut::<HttpPeer>().ok_or_else(|| {
+        let mut backend = upstream
+            .select_backend_excluding(session, excluded)
+            .ok_or_else(|| {
+                ProxyError::UpstreamSelection(format!(
+                    "No healthy backend available for route '{}'",
+                    self.inner.id
+                ))
+            })?;
+        // Move the peer out of the already-cloned backend instead of cloning
+        // it a second time (Pingora's selection clones the whole `Backend`,
+        // ext included). The retained backend is only read for
+        // addr/weight/priority afterwards, never for its peer.
+        let peer = backend.ext.remove::<HttpPeer>().ok_or_else(|| {
             ProxyError::UpstreamSelection(
                 "Missing selected backend metadata for HttpPeer".to_string(),
             )
         })?;
 
         Ok(UpstreamSelection {
-            peer: Box::new(peer.clone()),
+            peer: Box::new(peer),
             upstream,
             backend,
         })
@@ -401,15 +421,24 @@ pub(crate) fn apply_route_timeout(route_timeout: Option<&config::Timeout>, p: &m
     }
 }
 
+/// Normalize APISIX trailing `/*` to matchit's `{*path_splat}` catch-all so
+/// grouping and router insertion share one canonical pattern key.
+fn normalize_uri_pattern(uri: &str) -> Cow<'_, str> {
+    match uri.strip_suffix("/*") {
+        Some(prefix) => Cow::Owned(format!("{prefix}/{{*path_splat}}")),
+        None => Cow::Borrowed(uri),
+    }
+}
+
 #[derive(Default)]
 pub struct MatchEntry {
     /// Router for non-host URI matching
-    non_host_uri: MatchRouter<Vec<Arc<ProxyRoute>>>,
+    non_host_uri: MatchRouter<Vec<Arc<MatchedRoute>>>,
     /// Exact (lowercased) host -> URI router
-    exact_hosts: std::collections::HashMap<String, MatchRouter<Vec<Arc<ProxyRoute>>>>,
+    exact_hosts: std::collections::HashMap<String, MatchRouter<Vec<Arc<MatchedRoute>>>>,
     /// Wildcard suffix (e.g. `".example.com"` for `"*.example.com"`) -> URI router,
     /// sorted longest-suffix-first so the most specific wildcard wins.
-    wildcard_hosts: Vec<(String, MatchRouter<Vec<Arc<ProxyRoute>>>)>,
+    wildcard_hosts: Vec<(String, MatchRouter<Vec<Arc<MatchedRoute>>>)>,
     /// Whether global rules enable CORS, making every method-compatible route
     /// a preflight fallback candidate. Compiled at build time.
     global_cors: bool,
@@ -418,7 +447,7 @@ pub struct MatchEntry {
 impl MatchEntry {
     pub(crate) fn build(
         routes: &std::collections::HashMap<String, Arc<ProxyRoute>>,
-        global_plugins: &ProxyPluginExecutor,
+        global_plugins: &Arc<ProxyPluginExecutor>,
     ) -> ProxyResult<Self> {
         // Make the matcher deterministic across process restarts: `HashMap`
         // iteration order is randomized, and equal-priority routes sharing the
@@ -432,15 +461,15 @@ impl MatchEntry {
                 .then_with(|| a.inner.id.cmp(&b.inner.id))
         });
 
-        let mut non_host_groups: std::collections::HashMap<String, Vec<Arc<ProxyRoute>>> =
+        let mut non_host_groups: std::collections::HashMap<String, Vec<Arc<MatchedRoute>>> =
             std::collections::HashMap::new();
         let mut exact_host_groups: std::collections::HashMap<
             String,
-            std::collections::HashMap<String, Vec<Arc<ProxyRoute>>>,
+            std::collections::HashMap<String, Vec<Arc<MatchedRoute>>>,
         > = std::collections::HashMap::new();
         let mut wildcard_host_groups: std::collections::HashMap<
             String,
-            std::collections::HashMap<String, Vec<Arc<ProxyRoute>>>,
+            std::collections::HashMap<String, Vec<Arc<MatchedRoute>>>,
         > = std::collections::HashMap::new();
 
         // Group by exact host/URI pattern string before inserting into matchit.
@@ -448,15 +477,25 @@ impl MatchEntry {
         // matching rather than exact-key lookup, which would merge lower-priority
         // specific routes into an already-inserted wildcard route.
         for route in sorted_routes {
+            // Precompile this snapshot's global+route pipeline once per
+            // route; every matcher entry for the route shares the `Arc`.
+            let matched = Arc::new(MatchedRoute {
+                pipeline: Arc::new(CompiledPluginPipeline::new(
+                    global_plugins.clone(),
+                    route.plugin_executor.clone(),
+                )),
+                route: route.clone(),
+            });
             let route_hosts = route.get_hosts();
             let uris = route.inner.get_uris();
 
             if route_hosts.is_empty() {
                 for uri in uris {
+                    let pattern = normalize_uri_pattern(uri).into_owned();
                     non_host_groups
-                        .entry(uri.to_string())
+                        .entry(pattern)
                         .or_default()
-                        .push(route.clone());
+                        .push(matched.clone());
                 }
             } else {
                 for host in route_hosts {
@@ -467,10 +506,8 @@ impl MatchEntry {
                         exact_host_groups.entry(normalized).or_default()
                     };
                     for uri in &uris {
-                        target
-                            .entry((*uri).to_string())
-                            .or_default()
-                            .push(route.clone());
+                        let pattern = normalize_uri_pattern(uri).into_owned();
+                        target.entry(pattern).or_default().push(matched.clone());
                     }
                 }
             }
@@ -498,19 +535,19 @@ impl MatchEntry {
     }
 
     fn compile_uri_router(
-        groups: std::collections::HashMap<String, Vec<Arc<ProxyRoute>>>,
-    ) -> ProxyResult<MatchRouter<Vec<Arc<ProxyRoute>>>> {
+        groups: std::collections::HashMap<String, Vec<Arc<MatchedRoute>>>,
+    ) -> ProxyResult<MatchRouter<Vec<Arc<MatchedRoute>>>> {
         // Insert in deterministic pattern order so conflict errors are reproducible.
         let mut entries: Vec<_> = groups.into_iter().collect();
         entries.sort_by(|(a, _), (b, _)| a.cmp(b));
 
         let mut router = MatchRouter::new();
-        for (uri, routes) in entries {
+        for (pattern, routes) in entries {
             let first_id = routes
                 .first()
-                .map(|r| r.inner.id.clone())
+                .map(|r| r.route.inner.id.clone())
                 .unwrap_or_else(|| "<unknown>".to_string());
-            router.insert(uri, routes).map_err(|e| {
+            router.insert(pattern, routes).map_err(|e| {
                 ProxyError::Configuration(format!(
                     "Failed to build route matcher for '{first_id}': {e}"
                 ))
@@ -631,16 +668,15 @@ impl MatchEntry {
     }
 
     fn match_preflight_uri(
-        match_router: &MatchRouter<Vec<Arc<ProxyRoute>>>,
+        match_router: &MatchRouter<Vec<Arc<MatchedRoute>>>,
         uri: &str,
         method: &str,
         global_cors: bool,
     ) -> RouteMatchResult {
         let matched = match_router.at(uri).ok()?;
-        let route = matched
-            .value
-            .iter()
-            .find(|route| (global_cors || route.serves_preflight) && route.allows_method(method))?;
+        let route = matched.value.iter().find(|matched| {
+            (global_cors || matched.route.serves_preflight) && matched.route.allows_method(method)
+        })?;
         let params = if matched.params.is_empty() {
             Vec::new()
         } else {
@@ -655,12 +691,15 @@ impl MatchEntry {
 
     /// Matches a URI to a route.
     fn match_uri_method(
-        match_router: &MatchRouter<Vec<Arc<ProxyRoute>>>,
+        match_router: &MatchRouter<Vec<Arc<MatchedRoute>>>,
         uri: &str,
         method: &str,
     ) -> RouteMatchResult {
         if let Ok(v) = match_router.at(uri) {
-            let route = v.value.iter().find(|route| route.allows_method(method))?;
+            let route = v
+                .value
+                .iter()
+                .find(|matched| matched.route.allows_method(method))?;
 
             let params = (!v.params.is_empty()).then(|| {
                 v.params
@@ -935,8 +974,105 @@ mod tests {
             let (_, route) = matcher
                 .match_host_uri_method(None, "/tie", "GET")
                 .expect("route matches");
-            assert_eq!(route.inner.id, "alpha");
+            assert_eq!(route.route.inner.id, "alpha");
         }
+    }
+
+    #[test]
+    fn apisix_trailing_wildcard_matches_like_catch_all() {
+        // Regression: "/api/*" used to be inserted into matchit literally
+        // and matched only the literal path, so the documented quickstart
+        // route never fired. It must compile to a catch-all.
+        let resolver = crate::proxy::upstream::discovery::build_resolver_for_state().unwrap();
+        let route = Arc::new(
+            ProxyRoute::build(
+                config::Route {
+                    id: "api".to_string(),
+                    name: None,
+                    uri: Some("/api/*".to_string()),
+                    uris: vec![],
+                    methods: vec![],
+                    host: None,
+                    hosts: vec![],
+                    priority: 0,
+                    plugins: HashMap::new(),
+                    upstream: None,
+                    upstream_id: None,
+                    service_id: None,
+                    timeout: None,
+                    enable_websocket: false,
+                },
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                &config::EffectiveDefaults::default(),
+                &resolver,
+            )
+            .unwrap(),
+        );
+        let mut routes = HashMap::new();
+        routes.insert("api".to_string(), route);
+        let matcher = MatchEntry::build(&routes, &ProxyPluginExecutor::default_shared()).unwrap();
+        for path in ["/api/users", "/api/a/b/c"] {
+            let (_, matched) = matcher
+                .match_host_uri_method(None, path, "GET")
+                .unwrap_or_else(|| panic!("{path} must match /api/*"));
+            assert_eq!(matched.route.inner.id, "api");
+        }
+        assert!(matcher
+            .match_host_uri_method(None, "/other", "GET")
+            .is_none());
+    }
+
+    #[test]
+    fn apisix_trailing_wildcard_coexists_with_explicit_catchall_across_methods() {
+        let resolver = crate::proxy::upstream::discovery::build_resolver_for_state().unwrap();
+        let make = |id: &str, uri: &str, method: http::Method| {
+            Arc::new(
+                ProxyRoute::build(
+                    config::Route {
+                        id: id.to_string(),
+                        name: None,
+                        uri: Some(uri.to_string()),
+                        uris: vec![],
+                        methods: vec![method],
+                        host: None,
+                        hosts: vec![],
+                        priority: 0,
+                        plugins: HashMap::new(),
+                        upstream: None,
+                        upstream_id: None,
+                        service_id: None,
+                        timeout: None,
+                        enable_websocket: false,
+                    },
+                    &HashMap::new(),
+                    &HashMap::new(),
+                    &HashMap::new(),
+                    &config::EffectiveDefaults::default(),
+                    &resolver,
+                )
+                .unwrap(),
+            )
+        };
+        let mut routes = HashMap::new();
+        routes.insert(
+            "get-splat".to_string(),
+            make("get-splat", "/api/*", http::Method::GET),
+        );
+        routes.insert(
+            "post-splat".to_string(),
+            make("post-splat", "/api/{*path_splat}", http::Method::POST),
+        );
+        let matcher = MatchEntry::build(&routes, &ProxyPluginExecutor::default_shared()).unwrap();
+        let (_, get_hit) = matcher
+            .match_host_uri_method(None, "/api/items", "GET")
+            .expect("GET /api/items matches");
+        assert_eq!(get_hit.route.inner.id, "get-splat");
+        let (_, post_hit) = matcher
+            .match_host_uri_method(None, "/api/items", "POST")
+            .expect("POST /api/items matches");
+        assert_eq!(post_hit.route.inner.id, "post-splat");
     }
 
     #[test]
@@ -993,11 +1129,11 @@ mod tests {
         let (_, matched_admin) = matcher
             .match_host_uri_method(None, "/admin/secret", "POST")
             .expect("exact POST /admin/secret must match");
-        assert_eq!(matched_admin.inner.id, "admin-secret");
+        assert_eq!(matched_admin.route.inner.id, "admin-secret");
         let (_, matched_public) = matcher
             .match_host_uri_method(None, "/public/anything", "GET")
             .expect("GET catch-all must still match");
-        assert_eq!(matched_public.inner.id, "catch-all");
+        assert_eq!(matched_public.route.inner.id, "catch-all");
     }
 
     #[test]
@@ -1055,12 +1191,12 @@ mod tests {
         let (_, matched_admin) = matcher
             .match_host_uri_method(Some("admin.example.com"), "/secret", "GET")
             .expect("admin.example.com/secret must match");
-        assert_eq!(matched_admin.inner.id, "admin");
+        assert_eq!(matched_admin.route.inner.id, "admin");
         // Exact host missing a URI falls back to matching wildcard host.
         let (_, matched_wildcard) = matcher
             .match_host_uri_method(Some("admin.example.com"), "/shared", "GET")
             .expect("admin.example.com/shared must fall back to *.example.com");
-        assert_eq!(matched_wildcard.inner.id, "wildcard");
+        assert_eq!(matched_wildcard.route.inner.id, "wildcard");
     }
 
     #[test]

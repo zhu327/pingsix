@@ -13,7 +13,7 @@ use validator::{Validate, ValidationError};
 
 use crate::{
     core::{FilterVerdict, ProxyContext, ProxyError, ProxyPlugin, ProxyResult},
-    plugins::{config::parse_and_validate_plugin_config, ctx_keys::next_instance_ctx_key},
+    plugins::config::parse_and_validate_plugin_config,
 };
 
 pub(crate) mod http;
@@ -56,8 +56,26 @@ fn resolve_max_file_size(configured: Option<usize>, global_default: usize) -> us
     configured.unwrap_or(global_default)
 }
 
-// Context key for sharing cache settings between plugin and HttpService
+// Context key for sharing cache settings between plugin and HttpService.
+// Retained for embedders/tests that still use the `vars` slot; the request
+// hot path reads the dedicated `ProxyContext::cache_settings` field via
+// [`ctx_cache_settings`] instead (no hash probe or key allocation).
 pub const CTX_KEY_CACHE_SETTINGS: &str = "pingsix_cache_settings";
+
+/// Read this request's cache settings from the dedicated context field.
+pub(crate) fn ctx_cache_settings(ctx: &crate::core::ProxyContext) -> Option<&Arc<CacheSettings>> {
+    ctx.cache_settings
+        .as_deref()
+        .and_then(|value| value.downcast_ref::<Arc<CacheSettings>>())
+}
+
+/// Install this request's cache settings into the dedicated context field.
+pub(crate) fn set_ctx_cache_settings(
+    ctx: &mut crate::core::ProxyContext,
+    settings: Arc<CacheSettings>,
+) {
+    ctx.cache_settings = Some(Box::new(settings));
+}
 
 /// Lightweight cache configuration passed to HttpService.
 ///
@@ -95,9 +113,6 @@ pub struct CacheSettings {
     /// non-empty and not `"0"` suppresses STORING the response; existing
     /// entries are still eligible for a cache hit (response-side semantics).
     pub no_cache: Arc<Vec<String>>,
-    /// Per-instance context key storing this request's `no_cache` decision
-    /// for the response-side store check.
-    pub no_cache_flag_key: String,
     /// APISIX `cache_control` (see [`PluginConfig::cache_control`]): `None`
     /// keeps pingsix legacy behavior, `Some(false)` pins storage freshness to
     /// `ttl` and disables the request-side `no-cache` bypass.
@@ -526,7 +541,6 @@ pub fn create_cache_plugin(
     };
 
     // Pre-build cache settings at plugin creation to avoid per-request overhead
-    let no_cache_flag_key = next_instance_ctx_key("pingsix_proxy_cache_no_cache_");
     let cache_settings = Arc::new(CacheSettings {
         ttl: Duration::from_secs(config.ttl),
         statuses,
@@ -541,7 +555,6 @@ pub fn create_cache_plugin(
         cache_key: config.cache_key.clone().map(Arc::new),
         cache_bypass: Arc::new(config.cache_bypass.clone().unwrap_or_default()),
         no_cache: Arc::new(config.no_cache.clone().unwrap_or_default()),
-        no_cache_flag_key,
         cache_control: config.cache_control,
         consumer_isolation: config.consumer_isolation,
         policy_fingerprint,
@@ -607,8 +620,8 @@ impl ProxyPlugin for PluginCache {
         //    PURGE is opt-in (`enable_purge`) because it is unauthenticated:
         //    with it disabled a PURGE is proxied like any other method.
         if method.as_str() == "PURGE" && self.cache_settings.enable_purge {
-            ctx.set(self.cache_settings.no_cache_flag_key.clone(), false);
-            ctx.set(CTX_KEY_CACHE_SETTINGS, self.cache_settings.clone());
+            ctx.cache_no_cache = false;
+            set_ctx_cache_settings(ctx, self.cache_settings.clone());
             log::trace!("Cache enabled for PURGE {path}");
             return Ok(FilterVerdict::Continue);
         }
@@ -633,7 +646,7 @@ impl ProxyPlugin for PluginCache {
         //    still eligible for a cache hit (APISIX response-side semantics).
         let no_cache = !self.cache_settings.no_cache.is_empty()
             && http::no_cache_requested(&self.cache_settings.no_cache, session.req_header());
-        ctx.set(self.cache_settings.no_cache_flag_key.clone(), no_cache);
+        ctx.cache_no_cache = no_cache;
         if no_cache {
             log::trace!("Cache store disabled via no_cache template");
         }
@@ -653,7 +666,7 @@ impl ProxyPlugin for PluginCache {
         }
 
         // 7. All checks passed. Put the lightweight CacheSettings into context.
-        ctx.set(CTX_KEY_CACHE_SETTINGS, self.cache_settings.clone());
+        set_ctx_cache_settings(ctx, self.cache_settings.clone());
         log::trace!("Cache enabled for {method} {path}");
 
         Ok(FilterVerdict::Continue)
@@ -688,7 +701,6 @@ mod tests {
             cache_key: config.cache_key.clone().map(Arc::new),
             cache_bypass: Arc::new(config.cache_bypass.clone().unwrap_or_default()),
             no_cache: Arc::new(config.no_cache.clone().unwrap_or_default()),
-            no_cache_flag_key: "test-no-cache-flag".to_string(),
             cache_control: config.cache_control,
             consumer_isolation: config.consumer_isolation,
             policy_fingerprint: 0,
@@ -1048,17 +1060,11 @@ mod tests {
         let mut session = cache_session(&[("X-Private", "1")]).await;
         plugin.request_filter(&mut session, &mut ctx).await.unwrap();
         assert!(
-            ctx.get::<Arc<CacheSettings>>(CTX_KEY_CACHE_SETTINGS)
-                .is_some(),
+            ctx_cache_settings(&ctx).is_some(),
             "no_cache must keep the request eligible for cache LOOKUP (hits)"
         );
-        let settings = ctx
-            .get::<Arc<CacheSettings>>(CTX_KEY_CACHE_SETTINGS)
-            .unwrap();
-        assert!(ctx
-            .get::<bool>(&settings.no_cache_flag_key)
-            .copied()
-            .unwrap_or(false));
+        let _settings = ctx_cache_settings(&ctx).unwrap();
+        assert!(ctx.cache_no_cache);
         assert!(matches!(
             response_cacheability(&cacheable_response(), &ctx).unwrap(),
             RespCacheable::Uncacheable(_)
@@ -1068,13 +1074,8 @@ mod tests {
         let mut ctx = ProxyContext::default();
         let mut session = cache_session(&[]).await;
         plugin.request_filter(&mut session, &mut ctx).await.unwrap();
-        let settings = ctx
-            .get::<Arc<CacheSettings>>(CTX_KEY_CACHE_SETTINGS)
-            .unwrap();
-        assert!(!ctx
-            .get::<bool>(&settings.no_cache_flag_key)
-            .copied()
-            .unwrap_or(false));
+        let _settings = ctx_cache_settings(&ctx).unwrap();
+        assert!(!ctx.cache_no_cache);
         assert!(matches!(
             response_cacheability(&cacheable_response(), &ctx).unwrap(),
             RespCacheable::Cacheable(_)
@@ -1093,8 +1094,7 @@ mod tests {
         let mut session = cache_session(&[("X-Bypass", "1")]).await;
         plugin.request_filter(&mut session, &mut ctx).await.unwrap();
         assert!(
-            ctx.get::<Arc<CacheSettings>>(CTX_KEY_CACHE_SETTINGS)
-                .is_none(),
+            ctx_cache_settings(&ctx).is_none(),
             "cache_bypass must disable the cache for this request"
         );
         assert!(matches!(

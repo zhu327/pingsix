@@ -27,23 +27,23 @@ use prometheus::{register_int_counter_vec, IntCounter, IntCounterVec};
 use crate::{
     config::{self, CacheDefaults},
     core::{
-        CompiledPluginPipeline, PassiveOutcome, PluginPhases, ProxyContext, ProxyError,
-        ProxyPluginExecutor, RouteContext, UpstreamSelection,
+        PassiveOutcome, PluginPhases, ProxyContext, ProxyError, RouteContext, UpstreamSelection,
     },
     plugins::cache::{
+        ctx_cache_settings,
         http::{
             cache_key, cache_vary, credential_cache_key_component, error_status,
             headers_indicate_shared_cache_credentials, response_cacheability, should_enable_purge,
             should_enable_request_cache,
         },
-        CacheSettings, CTX_KEY_CACHE_SETTINGS,
     },
     proxy::{route::apply_route_timeout, runtime::RuntimeStore},
 };
 
-/// A WebSocket upgrade is trusted only when both RFC 7230/6455 handshake
-/// headers are present. In particular, an arbitrary `Upgrade` header must not
-/// alter upstream timeout behavior.
+/// A WebSocket upgrade is trusted only when the complete RFC 6455 handshake
+/// is present: `Connection: upgrade`, `Upgrade: websocket`, a non-empty
+/// `Sec-WebSocket-Key`, and `Sec-WebSocket-Version: 13`. In particular, an
+/// arbitrary `Upgrade` header must not alter upstream timeout behavior.
 fn is_websocket_upgrade(headers: &http::HeaderMap) -> bool {
     let connection_has_upgrade = headers
         .get_all(http::header::CONNECTION)
@@ -56,7 +56,41 @@ fn is_websocket_upgrade(headers: &http::HeaderMap) -> bool {
         .iter()
         .filter_map(|value| value.to_str().ok())
         .any(|value| value.trim().eq_ignore_ascii_case("websocket"));
-    connection_has_upgrade && upgrade_is_websocket
+    let has_key = headers
+        .get("sec-websocket-key")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| !value.trim().is_empty());
+    let version_13 = headers
+        .get_all("sec-websocket-version")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| token.trim() == "13");
+    connection_has_upgrade && upgrade_is_websocket && has_key && version_13
+}
+
+/// Pingora's default retry policy for `error_while_proxy`, extracted so the
+/// `ReusedOnly` decision can be unit tested without a live session.
+///
+/// Non-idempotent requests and truncated retry buffers are never retried;
+/// otherwise a `ReusedOnly` error is decided by whether the failed upstream
+/// connection was reused. Leaving it undecided makes Pingora panic
+/// ("Retry is not decided") when it inspects the error, so every path
+/// through this helper must end in a decided state.
+fn apply_default_retry_policy(
+    e: Box<Error>,
+    peer: &HttpPeer,
+    is_idempotent: bool,
+    retry_buffer_truncated: bool,
+    client_reused: bool,
+) -> Box<Error> {
+    let mut e = e.more_context(format!("Peer: {peer}"));
+    if !is_idempotent || retry_buffer_truncated {
+        e.set_retry(false);
+    } else {
+        e.retry.decide_reuse(client_reused);
+    }
+    e
 }
 
 static CACHE_REQUESTS: Lazy<IntCounterVec> = Lazy::new(|| {
@@ -130,7 +164,7 @@ impl CacheRuntime {
 /// Proxy service.
 ///
 /// Manages the proxying of requests to upstream servers. Plugin composition,
-/// ordering, and phase traversal live in [`CompiledPluginPipeline`]; this type
+/// ordering, and phase traversal live in `CompiledPluginPipeline`; this type
 /// only adapts Pingora callbacks to it.
 pub struct HttpService {
     runtime: Arc<RuntimeStore>,
@@ -171,54 +205,66 @@ impl ProxyHttp for HttpService {
 
         // Load one immutable runtime snapshot for all data-plane configuration
         // used here, via the zero-atomic guard: route matching only extracts
-        // owned `Arc`s (global executor, matched route), so the guard is
-        // dropped before any `.await`.
-        let (global_plugins, route_match) = {
+        // owned `Arc`s (global pipeline, matched route + its precompiled
+        // pipeline), so the guard is dropped before any `.await`.
+        let (global_pipeline, route_match) = {
             let runtime = self.runtime.load_guard();
-            let global_plugins = runtime.global_plugins.clone();
+            let global_pipeline = runtime.global_pipeline.clone();
             // Preflight fallback eligibility (route/service/global CORS) is
             // compiled into the route matcher at snapshot build time.
             let route_match = match runtime.route_matcher.match_request(session) {
                 Some(route_match) => Some(route_match),
                 None => runtime.route_matcher.match_preflight(session),
             };
-            (global_plugins, route_match)
+            (global_pipeline, route_match)
         };
 
         // Only hash credentials when an applicable layer actually enables
         // shared-cache consumer isolation; route matching above does not
         // mutate headers, so the digest is still captured from the ORIGINAL
         // headers before any plugin can strip them.
-        let needs_credential_digest = global_plugins.needs_credential_digest()
+        let needs_credential_digest = global_pipeline.needs_credential_digest()
             || route_match
                 .as_ref()
-                .is_some_and(|(_, route)| route.needs_credential_digest());
+                .is_some_and(|(_, matched)| matched.route.needs_credential_digest());
         ctx.needs_credential_digest = needs_credential_digest;
         if needs_credential_digest && ctx.original_request_had_credentials {
             ctx.original_credential_digest =
                 Some(credential_cache_key_component(session.req_header()));
         }
 
-        if let Some((route_params, route)) = route_match {
-            let executor = route.build_plugin_executor();
+        if let Some((route_params, matched)) = route_match {
             ctx.route_params = Some(route_params);
-            ctx.pipeline = CompiledPluginPipeline::new(global_plugins, executor);
-            ctx.route = Some(route);
+            ctx.pipeline = Some(matched.pipeline.clone());
+            ctx.route = Some(matched.route.clone());
         } else {
-            ctx.pipeline =
-                CompiledPluginPipeline::new(global_plugins, ProxyPluginExecutor::default_shared());
+            ctx.pipeline = Some(global_pipeline);
         }
 
-        if !ctx.pipeline.has_phase(PluginPhases::EARLY_REQUEST) {
+        if !ctx
+            .compiled_pipeline()
+            .has_phase(PluginPhases::EARLY_REQUEST)
+        {
             return Ok(());
         }
         // Execute global rule plugins, then route/service plugins.
-        let pipeline = ctx.pipeline.clone();
+        let pipeline = ctx.pipeline_arc();
         pipeline.early_request_filter(session, ctx).await
     }
 
     /// Filters incoming requests
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
+        if ctx.compiled_pipeline().has_phase(PluginPhases::REQUEST) {
+            // Execute global rule plugins, then route/service plugins. The
+            // pipeline is cloned out of `ctx` so its phase methods can borrow
+            // `ctx` mutably. Global plugins also run for unmatched routes:
+            // ip-restriction/jwt-auth/limit-req must still see (and can
+            // reject) scanning traffic that matches no route.
+            let pipeline = ctx.pipeline_arc();
+            if pipeline.request_filter(session, ctx).await? {
+                return Ok(true);
+            }
+        }
         if ctx.route.is_none() {
             crate::utils::response::send_exit_response(
                 session,
@@ -231,14 +277,7 @@ impl ProxyHttp for HttpService {
             .await?;
             return Ok(true);
         }
-
-        if !ctx.pipeline.has_phase(PluginPhases::REQUEST) {
-            return Ok(false);
-        }
-        // Execute global rule plugins, then route/service plugins. The pipeline
-        // is cloned out of `ctx` so its phase methods can borrow `ctx` mutably.
-        let pipeline = ctx.pipeline.clone();
-        pipeline.request_filter(session, ctx).await
+        Ok(false)
     }
 
     /// Selects an upstream peer for the request.
@@ -261,14 +300,17 @@ impl ProxyHttp for HttpService {
         // Both selection paths compile the same artifact: peer + owning
         // selector.
         let selection = if let Some(upstream) = ctx.upstream_override.clone() {
-            let mut backend = upstream.select_backend(session).ok_or_else(|| {
-                ProxyError::UpstreamSelection("Traffic-split selected no backend".to_string())
-            })?;
+            let mut backend = upstream
+                .select_backend_excluding(session, &ctx.failed_backends)
+                .ok_or_else(|| {
+                    ProxyError::UpstreamSelection("Traffic-split selected no backend".to_string())
+                })?;
+            // Move the peer out of Pingora's already-cloned backend (see
+            // `ProxyRoute::select_upstream`) instead of cloning it again.
             let peer = backend
                 .ext
-                .get_mut::<HttpPeer>()
-                .ok_or_else(|| ProxyError::Internal("Peer missing".into()))?
-                .clone();
+                .remove::<HttpPeer>()
+                .ok_or_else(|| ProxyError::Internal("Peer missing".into()))?;
             UpstreamSelection {
                 peer: Box::new(peer),
                 upstream,
@@ -279,7 +321,7 @@ impl ProxyHttp for HttpService {
                 .route
                 .as_ref()
                 .ok_or_else(|| ProxyError::Internal("Route not found".into()))?;
-            route.select_upstream(session)?
+            route.select_upstream(session, &ctx.failed_backends)?
         };
 
         let (mut peer, selected) = selection.into_peer();
@@ -305,8 +347,11 @@ impl ProxyHttp for HttpService {
         }
 
         // (4) Plugin-owned peer policy.
-        if ctx.pipeline.has_phase(PluginPhases::UPSTREAM_PEER) {
-            let pipeline = ctx.pipeline.clone();
+        if ctx
+            .compiled_pipeline()
+            .has_phase(PluginPhases::UPSTREAM_PEER)
+        {
+            let pipeline = ctx.pipeline_arc();
             pipeline.upstream_peer_filter(session, &mut peer, ctx)?;
         }
 
@@ -320,8 +365,11 @@ impl ProxyHttp for HttpService {
         upstream_request: &mut RequestHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
-        if ctx.pipeline.has_phase(PluginPhases::UPSTREAM_REQUEST) {
-            let pipeline = ctx.pipeline.clone();
+        if ctx
+            .compiled_pipeline()
+            .has_phase(PluginPhases::UPSTREAM_REQUEST)
+        {
+            let pipeline = ctx.pipeline_arc();
             pipeline
                 .upstream_request_filter(session, upstream_request, ctx)
                 .await?;
@@ -349,23 +397,37 @@ impl ProxyHttp for HttpService {
         Ok(())
     }
 
+    /// Passive health observation lives here, not in `response_filter`:
+    /// this hook only fires for responses that really came from the
+    /// upstream, whereas `response_filter` also fires for cache-served
+    /// responses — including stale-if-error fallbacks after an origin
+    /// failure, whose healthy-looking cached headers would otherwise
+    /// "cure" the backend that just failed.
+    async fn upstream_response_filter(
+        &self,
+        _session: &mut Session,
+        upstream_response: &mut ResponseHeader,
+        ctx: &mut Self::CTX,
+    ) -> Result<()> {
+        if !upstream_response.status.is_informational() {
+            if let Some(selected) = ctx.selected.as_ref() {
+                selected.upstream.observe_passive(
+                    &selected.backend,
+                    PassiveOutcome::Http(upstream_response.status.as_u16()),
+                );
+            }
+        }
+        Ok(())
+    }
+
     async fn response_filter(
         &self,
         session: &mut Session,
         upstream_response: &mut ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
-        // Passive health check: observe the real-traffic response status
-        // (APISIX `checks.passive` unhealthy/healthy counters).
-        if let Some(selected) = ctx.selected.as_ref() {
-            selected.upstream.observe_passive(
-                &selected.backend,
-                PassiveOutcome::Http(upstream_response.status.as_u16()),
-            );
-        }
-
         // Add X-Cache-Status header logic
-        if let Some(settings) = ctx.get::<Arc<CacheSettings>>(CTX_KEY_CACHE_SETTINGS) {
+        if let Some(settings) = ctx_cache_settings(ctx) {
             let cache_phase = session.cache.phase();
             let (status_str, counter) = match cache_phase {
                 CachePhase::Hit => ("HIT", &CACHE_OUTCOMES.hit),
@@ -382,10 +444,10 @@ impl ProxyHttp for HttpService {
             }
         }
 
-        if !ctx.pipeline.has_phase(PluginPhases::RESPONSE) {
+        if !ctx.compiled_pipeline().has_phase(PluginPhases::RESPONSE) {
             return Ok(());
         }
-        let pipeline = ctx.pipeline.clone();
+        let pipeline = ctx.pipeline_arc();
         pipeline
             .response_filter(session, upstream_response, ctx)
             .await
@@ -398,10 +460,13 @@ impl ProxyHttp for HttpService {
         end_of_stream: bool,
         ctx: &mut Self::CTX,
     ) -> Result<Option<Duration>> {
-        if !ctx.pipeline.has_phase(PluginPhases::RESPONSE_BODY) {
+        if !ctx
+            .compiled_pipeline()
+            .has_phase(PluginPhases::RESPONSE_BODY)
+        {
             return Ok(None);
         }
-        let pipeline = ctx.pipeline.clone();
+        let pipeline = ctx.pipeline_arc();
         pipeline.response_body_filter(session, body, end_of_stream, ctx)?;
         Ok(None)
     }
@@ -415,10 +480,13 @@ impl ProxyHttp for HttpService {
         end_of_stream: bool,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
-        if !ctx.pipeline.has_phase(PluginPhases::REQUEST_BODY) {
+        if !ctx
+            .compiled_pipeline()
+            .has_phase(PluginPhases::REQUEST_BODY)
+        {
             return Ok(());
         }
-        let pipeline = ctx.pipeline.clone();
+        let pipeline = ctx.pipeline_arc();
         pipeline
             .request_body_filter(session, body, end_of_stream, ctx)
             .await
@@ -457,11 +525,11 @@ impl ProxyHttp for HttpService {
     /// before any upstream fetch.
     fn is_purge(&self, session: &Session, ctx: &Self::CTX) -> bool {
         session.req_header().method.as_str() == "PURGE"
-            && should_enable_purge(ctx.get::<Arc<CacheSettings>>(CTX_KEY_CACHE_SETTINGS))
+            && should_enable_purge(ctx_cache_settings(ctx))
     }
 
     fn request_cache_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<()> {
-        let settings = ctx.get::<Arc<CacheSettings>>(CTX_KEY_CACHE_SETTINGS);
+        let settings = ctx_cache_settings(ctx);
         if should_enable_request_cache(&session.req_header().headers, settings, ctx) {
             let settings = settings.expect("cache settings checked above");
             log::debug!("Cache settings found, enabling Pingora cache.");
@@ -512,35 +580,57 @@ impl ProxyHttp for HttpService {
     }
 
     async fn logging(&self, session: &mut Session, e: Option<&Error>, ctx: &mut Self::CTX) {
-        if !ctx.pipeline.has_phase(PluginPhases::LOGGING) {
+        if !ctx.compiled_pipeline().has_phase(PluginPhases::LOGGING) {
             return;
         }
-        let pipeline = ctx.pipeline.clone();
+        let pipeline = ctx.pipeline_arc();
         pipeline.logging(session, e, ctx).await;
     }
 
     /// Observe only genuine post-connect upstream transport failures. Connection
     /// failures are observed in `fail_to_connect`, avoiding double counting.
+    /// The error then goes through Pingora's default retry policy: this
+    /// override used to return it undecided, which panics in Pingora when a
+    /// reused upstream connection died with a `ReusedOnly` error and loses
+    /// idempotent retries generally.
     fn error_while_proxy(
         &self,
-        _peer: &HttpPeer,
-        _session: &mut Session,
+        peer: &HttpPeer,
+        session: &mut Session,
         e: Box<Error>,
         ctx: &mut Self::CTX,
-        _client_reused: bool,
+        client_reused: bool,
     ) -> Box<Error> {
         if *e.esource() == ErrorSource::Upstream {
             if let Some(selected) = ctx.selected.as_ref() {
                 let outcome = match e.etype() {
-                    ErrorType::ReadTimedout | ErrorType::WriteTimedout => PassiveOutcome::Timeout,
-                    ErrorType::ReadError | ErrorType::WriteError | ErrorType::ConnectionClosed => {
-                        PassiveOutcome::TcpFailure
+                    ErrorType::ReadTimedout | ErrorType::WriteTimedout => {
+                        Some(PassiveOutcome::Timeout)
                     }
-                    _ => return e,
+                    ErrorType::ReadError | ErrorType::WriteError | ErrorType::ConnectionClosed => {
+                        Some(PassiveOutcome::TcpFailure)
+                    }
+                    _ => None,
                 };
-                selected
-                    .upstream
-                    .observe_passive(&selected.backend, outcome);
+                if let Some(outcome) = outcome {
+                    selected
+                        .upstream
+                        .observe_passive(&selected.backend, outcome);
+                }
+            }
+        }
+        let e = apply_default_retry_policy(
+            e,
+            peer,
+            session.req_header().method.is_idempotent(),
+            session.as_ref().retry_buffer_truncated(),
+            client_reused,
+        );
+        if e.retry() {
+            if let Some(selected) = ctx.selected.as_ref() {
+                if let Some(addr) = selected.backend.addr.as_inet().copied() {
+                    ctx.note_failed_backend(addr);
+                }
             }
         }
         e
@@ -580,6 +670,9 @@ impl ProxyHttp for HttpService {
                     if within_timeout {
                         ctx.tries += 1;
                         e.set_retry(true);
+                        if let Some(addr) = selected.backend.addr.as_inet().copied() {
+                            ctx.note_failed_backend(addr);
+                        }
                     }
                 }
             }
@@ -638,18 +731,52 @@ mod tests {
     }
 
     #[test]
-    fn websocket_upgrade_requires_both_handshake_headers() {
+    fn websocket_upgrade_requires_complete_handshake() {
         let mut headers = http::HeaderMap::new();
         headers.insert(http::header::UPGRADE, "websocket".parse().unwrap());
-        assert!(!is_websocket_upgrade(&headers));
-
         headers.insert(
             http::header::CONNECTION,
             "keep-alive, Upgrade".parse().unwrap(),
         );
+        // Connection+Upgrade alone are forgeable and must not relax timeouts.
+        assert!(!is_websocket_upgrade(&headers));
+
+        headers.insert(
+            "sec-websocket-key",
+            "dGhlIHNhbXBsZSBub25jZQ==".parse().unwrap(),
+        );
+        assert!(!is_websocket_upgrade(&headers), "missing version 13");
+
+        headers.insert("sec-websocket-version", "13".parse().unwrap());
         assert!(is_websocket_upgrade(&headers));
 
         headers.insert(http::header::UPGRADE, "h2c".parse().unwrap());
         assert!(!is_websocket_upgrade(&headers));
+    }
+
+    #[test]
+    fn default_retry_policy_decides_reused_only_without_panicking() {
+        use pingora_error::RetryType;
+
+        fn reused_only_error() -> Box<Error> {
+            let mut e = Error::new_str("upstream closed reused connection");
+            e.retry = RetryType::ReusedOnly;
+            e
+        }
+        let peer = HttpPeer::new("127.0.0.1:8080", false, "example.com".into());
+
+        // Idempotent request on a reused connection: retry (this is the
+        // idle keep-alive close case; undecided would panic in Pingora).
+        let e = apply_default_retry_policy(reused_only_error(), &peer, true, false, true);
+        assert!(e.retry());
+        // Fresh connection: do not retry.
+        let e = apply_default_retry_policy(reused_only_error(), &peer, true, false, false);
+        assert!(!e.retry());
+        // Non-idempotent: never retry, even when reused.
+        let e = apply_default_retry_policy(reused_only_error(), &peer, false, false, true);
+        assert!(!e.retry());
+        // Truncated retry buffer: never retry.
+        let e = apply_default_retry_policy(reused_only_error(), &peer, true, true, true);
+        assert!(!e.retry());
     }
 }

@@ -124,6 +124,53 @@ fn keyring_key_count(cfg: &config::Pingsix) -> usize {
 pub struct GatewayRuntime {
     server: Server,
     http_service: Option<Service<HttpProxy<HttpService>>>,
+    status: Arc<StatusStore>,
+    listener_addrs: Vec<std::net::SocketAddr>,
+}
+
+/// Translate an unspecified bind address (`0.0.0.0` or `[::]`) to the
+/// matching loopback address for local listener readiness probing.
+fn readiness_probe_target(addr: std::net::SocketAddr) -> std::net::SocketAddr {
+    match addr.ip() {
+        std::net::IpAddr::V4(v4) if v4.is_unspecified() => std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            addr.port(),
+        ),
+        std::net::IpAddr::V6(v6) if v6.is_unspecified() => std::net::SocketAddr::new(
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            addr.port(),
+        ),
+        _ => addr,
+    }
+}
+
+/// Confirm every proxy listener accepts TCP connections, then open the
+/// readiness gate. Pingora starts each service on its own thread inside
+/// `run_forever`, so binding completion has no synchronous hook; polling
+/// the real sockets is the observable equivalent (a completed connect
+/// means the kernel is listening and queuing, not merely configured).
+/// TLS listeners accept a bare TCP connect the same way.
+fn spawn_listener_readiness_poller(status: Arc<StatusStore>, addrs: Vec<std::net::SocketAddr>) {
+    let mut pending: Vec<std::net::SocketAddr> =
+        addrs.into_iter().map(readiness_probe_target).collect();
+    if pending.is_empty() {
+        status.mark_listeners_bound();
+        return;
+    }
+    std::thread::spawn(move || loop {
+        pending.retain(|target| {
+            std::net::TcpStream::connect_timeout(target, std::time::Duration::from_millis(100))
+                .map(|stream| {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                })
+                .is_err()
+        });
+        if pending.is_empty() {
+            status.mark_listeners_bound();
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    });
 }
 
 impl GatewayRuntime {
@@ -140,6 +187,16 @@ impl GatewayRuntime {
         // Single composition root: every submodule below receives references
         // into this one instance-owned state.
         let state = GatewayState::build(&config)?;
+        // Readiness must additionally wait for the proxy listeners to bind:
+        // static config loading marks the graph ready during build, long
+        // before `run()` starts accepting connections.
+        state.status.expect_listeners();
+        let listener_addrs: Vec<std::net::SocketAddr> = config
+            .pingsix
+            .listeners
+            .iter()
+            .map(|listener| listener.address)
+            .collect();
 
         let (etcd_sync, config_graph) = init_config_source(&config, &state)?;
 
@@ -188,6 +245,8 @@ impl GatewayRuntime {
         Ok(Self {
             server,
             http_service: Some(http_service),
+            status: state.status.clone(),
+            listener_addrs,
         })
     }
 
@@ -198,6 +257,8 @@ impl GatewayRuntime {
         log::debug!("Server bootstrapped, adding services");
         self.server
             .add_service(self.http_service.take().expect("proxy service was built"));
+
+        spawn_listener_readiness_poller(self.status.clone(), self.listener_addrs.clone());
 
         log::info!("Pingsix server running");
         self.server.run_forever();
@@ -331,6 +392,27 @@ fn build_proxy_service(
         HttpService::new(runtime.clone(), cache),
         PINGSIX_SERVICE,
     );
+
+    // Pingora applies `server_options` (incl. h2c) at the whole-service
+    // level, not per listener: with mixed plaintext listeners the first
+    // `offer_h2c: true` would silently enable h2c on every listener (and
+    // a later `false` cannot turn it back off). Reject the mixed shape at
+    // build time instead of polluting listeners the operator left plain.
+    let plaintext_h2c: Vec<bool> = cfg
+        .listeners
+        .iter()
+        .filter(|listener| listener.tls.is_none())
+        .map(|listener| listener.offer_h2c)
+        .collect();
+    if plaintext_h2c.contains(&true) && plaintext_h2c.contains(&false) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "mixed offer_h2c across plaintext listeners is unsupported: \
+             Pingora applies h2c per-service, so all plaintext listeners \
+             must share the same offer_h2c value",
+        )
+        .into());
+    }
 
     for list_cfg in cfg.listeners.iter() {
         if let Some(tls) = &list_cfg.tls {
@@ -524,6 +606,26 @@ mod tests {
             keyring: vec![],
         });
         assert!(GatewayState::build(&config).is_err());
+    }
+
+    #[test]
+    fn readiness_probe_target_preserves_address_family_for_unspecified_binds() {
+        assert_eq!(
+            readiness_probe_target("0.0.0.0:8080".parse().unwrap()),
+            "127.0.0.1:8080".parse().unwrap()
+        );
+        assert_eq!(
+            readiness_probe_target("[::]:8080".parse().unwrap()),
+            "[::1]:8080".parse().unwrap()
+        );
+        assert_eq!(
+            readiness_probe_target("10.0.0.5:8080".parse().unwrap()),
+            "10.0.0.5:8080".parse().unwrap()
+        );
+        assert_eq!(
+            readiness_probe_target("[::1]:8443".parse().unwrap()),
+            "[::1]:8443".parse().unwrap()
+        );
     }
 
     #[test]

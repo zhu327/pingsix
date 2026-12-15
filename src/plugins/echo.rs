@@ -44,7 +44,7 @@ pub fn create_echo_plugin(
         skip_body: next_instance_ctx_key("pingsix_echo_skip_body_"),
         before_emitted: next_instance_ctx_key("pingsix_echo_before_emitted_"),
     };
-    Ok(Arc::new(PluginEcho { config, keys }))
+    Ok(Arc::new(PluginEcho::new(config, keys)))
 }
 
 /// `PLUGIN_META::validate` capability: parse the typed config and run its
@@ -108,6 +108,10 @@ impl TryFrom<JsonValue> for PluginConfig {
             ));
         }
 
+        for (name, value) in &config.headers {
+            crate::plugins::config::validate_header_name_value(name, &value.render(), "echo")?;
+        }
+
         Ok(config)
     }
 }
@@ -116,6 +120,31 @@ impl TryFrom<JsonValue> for PluginConfig {
 pub struct PluginEcho {
     config: PluginConfig,
     keys: EchoContextKeys,
+    /// Configured headers with names parsed to `HeaderName` once at
+    /// construction; per response the plugin previously cloned each name
+    /// `String` and re-parsed it via `AsHeaderName`.
+    headers_parsed: Vec<(http::HeaderName, HeaderValue)>,
+}
+
+impl PluginEcho {
+    fn new(config: PluginConfig, keys: EchoContextKeys) -> Self {
+        // Config validation already rejects invalid header names; skip any
+        // that fail here defensively instead of panicking.
+        let headers_parsed = config
+            .headers
+            .iter()
+            .filter_map(|(name, value)| {
+                http::HeaderName::from_bytes(name.as_bytes())
+                    .ok()
+                    .map(|parsed| (parsed, value.clone()))
+            })
+            .collect();
+        Self {
+            config,
+            keys,
+            headers_parsed,
+        }
+    }
 }
 
 impl PluginEcho {
@@ -160,7 +189,7 @@ impl PluginEcho {
                         combined.extend_from_slice(prefix.as_bytes());
                         combined.extend_from_slice(&chunk);
                         chunk = combined.freeze();
-                        ctx.set(self.keys.before_emitted.clone(), true);
+                        ctx.set(&self.keys.before_emitted, true);
                     }
                 }
                 if end_of_stream {
@@ -179,7 +208,7 @@ impl PluginEcho {
                     if let Some(prefix) = self.config.before_body.as_deref() {
                         if !before_emitted {
                             out.extend_from_slice(prefix.as_bytes());
-                            ctx.set(self.keys.before_emitted.clone(), true);
+                            ctx.set(&self.keys.before_emitted, true);
                         }
                     }
                     if let Some(suffix) = self.config.after_body.as_deref() {
@@ -234,14 +263,14 @@ impl ProxyPlugin for PluginEcho {
                 .is_some_and(|encoding| !encoding.trim().eq_ignore_ascii_case("identity"));
             if compressed || bodyless {
                 log::debug!("echo: skipping body wrap for compressed/bodyless response");
-                ctx.set(self.keys.skip_body.clone(), true);
+                ctx.set(&self.keys.skip_body, true);
             } else {
                 clear_body_modified_headers(session.is_http2(), upstream_response)?;
             }
         }
 
-        for (name, value) in &self.config.headers {
-            upstream_response.insert_header(name.clone(), value.render())?;
+        for (name, value) in &self.headers_parsed {
+            upstream_response.insert_header(name, value.render())?;
         }
 
         Ok(())
@@ -305,10 +334,7 @@ mod tests {
     }
 
     fn plugin(cfg: JsonValue) -> PluginEcho {
-        PluginEcho {
-            config: PluginConfig::try_from(cfg).unwrap(),
-            keys: echo_context_keys(1),
-        }
+        PluginEcho::new(PluginConfig::try_from(cfg).unwrap(), echo_context_keys(1))
     }
 
     #[test]
@@ -351,7 +377,7 @@ mod tests {
     fn compressed_responses_are_passed_through() {
         let plugin = plugin(serde_json::json!({ "before_body": "[" }));
         let mut ctx = ProxyContext::default();
-        ctx.set(plugin.keys.skip_body.clone(), true);
+        ctx.set(&plugin.keys.skip_body, true);
 
         let mut chunk = Some(Bytes::from_static(b"gzip-bytes"));
         plugin.process_body_chunk(&mut chunk, true, &mut ctx);

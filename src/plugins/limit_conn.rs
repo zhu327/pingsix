@@ -393,18 +393,23 @@ impl PluginLimitConn {
             // states, and a still-full shard shares one stable overflow state
             // so overflowed keys never hold split guards. The sweep's fixed
             // budget prevents a request-time full scan.
-            .admit(key, LIMIT_CONN_OVERFLOW, |shard| {
-                shard.sweep(
-                    |state| state.count.load(Ordering::Relaxed) == 0,
-                    SweepMiss::PushBack,
-                )
-            })
-            .or_insert_with(|| {
-                Arc::new(ConnState {
-                    count: AtomicUsize::new(0),
-                    unit_delay: AtomicU64::new(self.config.default_conn_delay.to_bits()),
-                })
-            })
+            .admit_with(
+                key,
+                LIMIT_CONN_OVERFLOW,
+                |shard| {
+                    shard.sweep(
+                        |state| state.count.load(Ordering::Relaxed) == 0,
+                        SweepMiss::PushBack,
+                    )
+                },
+                || {
+                    Arc::new(ConnState {
+                        count: AtomicUsize::new(0),
+                        unit_delay: AtomicU64::new(self.config.default_conn_delay.to_bits()),
+                    })
+                },
+            )
+            .0
             .clone()
     }
 }
@@ -480,7 +485,7 @@ impl ProxyPlugin for PluginLimitConn {
             }
         }
 
-        ctx.set(self.guard_key.clone(), guards);
+        ctx.set(&self.guard_key, guards);
         Ok(FilterVerdict::Continue)
     }
 

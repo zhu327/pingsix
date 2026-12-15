@@ -81,18 +81,20 @@ fn collect_by_id<T: Validate + Identifiable>(
 /// submission, and the defense-in-depth gate candidate compilation runs on
 /// the decoded set it is handed.
 ///
-/// Today the checks are form-independent — validators never look inside
-/// secret values — so both named gates enforce the identical body; the name
-/// states which form the caller holds so future secret-shape checks attach
-/// to the right boundary.
+/// Plugin validators DO inspect secret values (e.g. base64-decoding a JWT
+/// secret), so content checks are only meaningful on decrypted values; both
+/// named gates therefore enforce the identical body on the logical form.
 pub fn validate_runtime_form(set: &ResourceConfigSet) -> ProxyResult<()> {
     validate_config_set(set)
 }
 
-/// Validation gate named after the *stored form*: decoded with
-/// `SecretMode::PreserveStored`, so secret fields may still be ciphertext.
-/// Used by the etcd CAS planner (`graph_mutation::decode`) when validating a
-/// planned PUT/DELETE before it is committed.
+/// Validation gate for a planned Admin PUT/DELETE (etcd CAS planner,
+/// `graph_mutation::decode`). The caller decodes the candidate graph with
+/// `SecretMode::DecryptForValidation` first — validating ciphertext would
+/// reject legitimate encrypted writes — while the bytes committed to the
+/// store remain the stored (encrypted) form. Values this keyring cannot
+/// decrypt keep their stored form so one unreadable sibling cannot block
+/// an unrelated mutation; the runtime ingestion path stays fail-closed.
 pub fn validate_stored_form(set: &ResourceConfigSet) -> ProxyResult<()> {
     validate_config_set(set)
 }

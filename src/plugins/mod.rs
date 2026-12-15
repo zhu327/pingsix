@@ -502,6 +502,9 @@ pub(crate) fn transform_plugin_secrets(
                 log::warn!("Skipping secret redaction for unknown plugin type '{name}'");
                 Ok(())
             }
+            // Validation-mode decode of an unknown plugin keeps the stored
+            // form; ordinary validation then reports the unknown plugin.
+            crate::utils::encryption::SecretOp::DecryptForValidation => Ok(()),
             crate::utils::encryption::SecretOp::Encrypt
             | crate::utils::encryption::SecretOp::Decrypt => Err(crate::core::ProxyError::Plugin(
                 format!("Unknown plugin type: {name}"),

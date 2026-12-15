@@ -211,8 +211,10 @@ impl ProxyPlugin for PluginPrometheus {
     async fn logging(&self, session: &mut Session, _e: Option<&Error>, ctx: &mut ProxyContext) {
         REQUESTS.inc();
 
-        // Clone route only once
-        let route = ctx.route.clone();
+        // Borrow the route; every use below is a shared read, and the one
+        // call that takes `&ProxyContext` (`normalize_path_template`) can
+        // coexist with this shared borrow.
+        let route = ctx.route.as_ref();
 
         // Extract response code
         let code = session
@@ -223,7 +225,7 @@ impl ProxyPlugin for PluginPrometheus {
         // Empty/missing names fall back to id (APISIX-compatible prefer_name).
         // Descriptive metadata lives behind the optional RouteLabels side
         // trait; routes without label data fall back to id-only labels.
-        let route_label = route.as_ref().map_or_else(
+        let route_label = route.map_or_else(
             || "",
             |r| {
                 prefer_label(
@@ -241,13 +243,13 @@ impl ProxyPlugin for PluginPrometheus {
         // configuration rather than the raw request Host, which is attacker
         // controllable. Collapse multi-host / wildcard routes to "*" and bound
         // the total number of distinct host labels via max_unique_hosts.
-        let host: Cow<'_, str> = route.as_ref().map_or(Cow::Borrowed(""), |r| {
+        let host: Cow<'_, str> = route.map_or(Cow::Borrowed(""), |r| {
             let hosts = r.labels().map_or(&[][..], |l| l.effective_hosts());
             self.limit_host_label(select_host_label(hosts))
         });
 
         // Extract service, falling back to "unknown" if service_id is None
-        let service = route.as_ref().map_or_else(
+        let service = route.map_or_else(
             || "unknown",
             |r| {
                 let labels = r.labels();
@@ -262,8 +264,11 @@ impl ProxyPlugin for PluginPrometheus {
             },
         );
 
-        // Node label is captured when the peer is handed to Pingora.
-        let node = ctx.selected.as_ref().map_or("", |s| s.node.as_str());
+        // Node label is captured when the peer is handed to Pingora. The
+        // address is stored as a `SocketAddr`; format it only here, where
+        // the label value is actually consumed.
+        let node_owned = ctx.selected.as_ref().map(|s| s.node.to_string());
+        let node = node_owned.as_deref().unwrap_or("");
 
         // Update Prometheus metrics with normalized path template
         STATUS

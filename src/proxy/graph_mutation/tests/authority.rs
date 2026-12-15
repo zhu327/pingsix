@@ -207,6 +207,95 @@ mod authority_tests {
     }
 
     #[tokio::test]
+    async fn put_rejects_non_object_body_without_panicking() {
+        let store = InMemoryGraphStore::new();
+        let graph = ConfigurationGraph::new(Arc::new(store));
+        let key = ResourceKey::new(ResourceKind::Route, "r1").unwrap();
+        for body in [
+            serde_json::json!([]),
+            serde_json::json!("x"),
+            serde_json::json!(42),
+            serde_json::json!(true),
+            serde_json::json!(null),
+        ] {
+            let err = graph.put(key.clone(), body).await.unwrap_err();
+            assert!(
+                matches!(err, GraphError::InvalidResource { .. }),
+                "non-object body must be InvalidResource, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn put_with_encryption_accepts_base64_jwt_secret() {
+        // Regression: with data_encryption enabled, the stored-form gate
+        // used to run plugin validation on ciphertext, so a base64 HS
+        // secret (ciphertext is not valid base64 plaintext) made every
+        // PUT fail. The graph-level PUT path must accept it end to end.
+        use crate::core::status::StatusStore;
+        use crate::proxy::runtime::RuntimeStore;
+        use crate::proxy::upstream::health_check::SharedHealthCheckService;
+        use crate::utils::encryption::KeyringService;
+
+        let store = Arc::new(InMemoryGraphStore::new());
+        let status = Arc::new(StatusStore::new());
+        let health_check = Arc::new(SharedHealthCheckService::new());
+        let runtime = Arc::new(RuntimeStore::with_state(status.clone(), health_check));
+        let resolver = crate::proxy::upstream::discovery::build_resolver_for_state().unwrap();
+        let keyring = Arc::new(KeyringService::new(true, &["test-key".to_string()]).unwrap());
+        let graph = ConfigurationGraph::with_state(
+            store.clone(),
+            status,
+            runtime,
+            crate::config::EffectiveDefaults::default(),
+            keyring,
+            resolver,
+        );
+
+        let up = ResourceKey::new(ResourceKind::Upstream, "u1").unwrap();
+        graph
+            .put(up, upstream_json("u1", "127.0.0.1:80"))
+            .await
+            .unwrap();
+
+        let route = ResourceKey::new(ResourceKind::Route, "r1").unwrap();
+        let mut value = route_json("r1", "u1");
+        value["plugins"] = serde_json::json!({
+            "jwt-auth": {
+                "algorithm": "HS256",
+                "base64_secret": true,
+                "secret": "c3VwZXJzZWNyZXQtdGVzdC1rZXk="
+            }
+        });
+        graph.put(route.clone(), value).await.unwrap();
+
+        // Stored form is ciphertext; the Admin read path redacts it.
+        let stored = store.snapshot().await.unwrap();
+        let raw = &stored.resources[&route].value;
+        assert!(String::from_utf8_lossy(raw).contains("$pingsix-enc:v1$"));
+        let view = graph.get(&route).await.unwrap().unwrap();
+        assert_eq!(view.value["plugins"]["jwt-auth"]["secret"], "***");
+
+        // A forged ciphertext prefix from a client PUT must fail as a 400
+        // InvalidResource rather than a 500 Secret fault.
+        let mut forged = route_json("r2", "u1");
+        forged["plugins"] = serde_json::json!({
+            "jwt-auth": {
+                "algorithm": "HS256",
+                "secret": "$pingsix-enc:v1$forged-garbage"
+            }
+        });
+        let err = graph
+            .put(ResourceKey::new(ResourceKind::Route, "r2").unwrap(), forged)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, GraphError::InvalidResource { .. }),
+            "forged ciphertext prefix must be InvalidResource (400), got {err:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn put_redacted_resave_restores_stored_secret() {
         let store = Arc::new(InMemoryGraphStore::new());
         let graph = ConfigurationGraph::new(store.clone());
@@ -573,8 +662,9 @@ mod authority_tests {
         let graph = ConfigurationGraph::new(store.clone());
 
         // Stored SSL whose key is ciphertext that cannot be decrypted (no
-        // keyring installed in unit tests). Validation must not attempt to
-        // decrypt it, so a repair PUT of an unrelated resource still works.
+        // keyring installed in unit tests). Validation-mode decoding leaves
+        // undecryptable values in stored form, so a repair PUT of an
+        // unrelated resource still works.
         let ssl = ResourceKey::new(ResourceKind::Ssl, "t1").unwrap();
         let mut ciphertext_ssl = ssl_json("t1");
         ciphertext_ssl["key"] = serde_json::json!("$pingsix-enc:v1$cipher");

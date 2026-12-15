@@ -42,6 +42,11 @@ pub fn require_docker(test_name: &str) -> bool {
     if docker_available() {
         return true;
     }
+    // CI sets PINGSIX_REQUIRE_DOCKER=1 so a runner without Docker fails
+    // loudly instead of silently skipping the etcd/control-plane suites.
+    if std::env::var_os("PINGSIX_REQUIRE_DOCKER").is_some_and(|v| v != "0") {
+        panic!("PINGSIX_REQUIRE_DOCKER is set but Docker is unavailable");
+    }
     if !DOCKER_SKIP_NOTICE_PRINTED.swap(true, Ordering::Relaxed) {
         eprintln!(
             "\nNOTE: Docker is unavailable — skipping Docker-backed integration tests\n\
@@ -237,6 +242,23 @@ pub fn wait_until_ready_reason(
         thread::sleep(Duration::from_millis(100));
     }
     None
+}
+
+/// Wait until a TCP connect to `addr` succeeds, with backoff. Readiness
+/// alone used to race listener binding (status could answer before the
+/// proxy socket accepted), so tests that immediately issue proxy requests
+/// should confirm the data-plane port itself is accepting.
+pub fn wait_for_tcp(addr: &str, timeout: Duration) -> bool {
+    let start = Instant::now();
+    let mut backoff = Duration::from_millis(25);
+    while start.elapsed() < timeout {
+        if std::net::TcpStream::connect(addr).is_ok() {
+            return true;
+        }
+        thread::sleep(backoff);
+        backoff = (backoff * 2).min(Duration::from_millis(500));
+    }
+    false
 }
 
 pub fn wait_until_proxy_body(

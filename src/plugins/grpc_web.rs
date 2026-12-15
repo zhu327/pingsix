@@ -156,9 +156,9 @@ impl ProxyPlugin for PluginGrpcWeb {
         ctx: &mut ProxyContext,
     ) -> Result<()> {
         let is_grpc_web = has_grpc_web_content_type(session);
-        ctx.set(self.request_marker_key.clone(), is_grpc_web);
+        ctx.set(&self.request_marker_key, is_grpc_web);
         ctx.set(
-            self.request_marker_text_key.clone(),
+            &self.request_marker_text_key,
             has_grpc_web_text_content_type(session),
         );
 
@@ -252,20 +252,31 @@ impl ProxyPlugin for PluginGrpcWeb {
         }
         let limit = self.config.max_req_body_size;
         if let Some(bytes) = body {
-            let accumulated = ctx.get::<u64>(&self.body_bytes_key).copied().unwrap_or(0);
+            // Steady state is an in-place `get_mut` bump: one hash probe per
+            // chunk, no key clone and no fresh `Box` allocation (the old
+            // get + set path allocated both on every chunk). Only the first
+            // chunk inserts the slot. The counter stays plugin-owned rather
+            // than sharing `ctx.request_body_bytes`, which client-control
+            // also accumulates — sharing it would double-count.
+            let chunk_len = bytes.len() as u64;
+            let (total, accumulated) = match ctx.get_mut::<u64>(&self.body_bytes_key) {
+                Some(slot) => {
+                    let accumulated = *slot;
+                    *slot = accumulated.saturating_add(chunk_len);
+                    (*slot, accumulated)
+                }
+                None => {
+                    ctx.set(&self.body_bytes_key, chunk_len);
+                    (chunk_len, 0)
+                }
+            };
             if Self::exceeds_after_chunk(limit, accumulated, bytes.len()) {
-                let total = accumulated.saturating_add(bytes.len() as u64);
-                ctx.set(self.body_bytes_key.clone(), total);
                 log::debug!("grpc-web: streamed {total} bytes exceeds limit {limit}");
                 return Err(Error::explain(
                     ErrorType::HTTPStatus(413),
                     format!("request body exceeded max_req_body_size {limit}"),
                 ));
             }
-            ctx.set(
-                self.body_bytes_key.clone(),
-                accumulated.saturating_add(bytes.len() as u64),
-            );
         }
         Ok(())
     }
@@ -443,7 +454,7 @@ mod tests {
         let mut resp = response_with_content_type("application/grpc");
         let mut session = session_with_content_type("application/grpc-web+proto").await;
         let mut ctx = ProxyContext::default();
-        ctx.set(plugin().request_marker_key.clone(), true);
+        ctx.set(&plugin().request_marker_key, true);
         plugin()
             .response_filter(&mut session, &mut resp, &mut ctx)
             .await
@@ -463,7 +474,7 @@ mod tests {
         let mut resp = response_with_content_type("application/grpc-web");
         let mut session = session_with_content_type("application/grpc-web+proto").await;
         let mut ctx = ProxyContext::default();
-        ctx.set(plugin().request_marker_key.clone(), false);
+        ctx.set(&plugin().request_marker_key, false);
         plugin()
             .response_filter(&mut session, &mut resp, &mut ctx)
             .await

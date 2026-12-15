@@ -277,7 +277,7 @@ pub fn transform_resource_secrets(
         "services" => Service::transform_secrets(value, op, keyring),
         "global_rules" => GlobalRule::transform_secrets(value, op, keyring),
         _ => match op {
-            SecretOp::Redact => Ok(()),
+            SecretOp::Redact | SecretOp::DecryptForValidation => Ok(()),
             SecretOp::Encrypt | SecretOp::Decrypt => Err(crate::core::ProxyError::Configuration(
                 format!("Unknown resource type '{resource_type}' for secret transform"),
             )),

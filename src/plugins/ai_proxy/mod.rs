@@ -466,8 +466,13 @@ impl ProxyPlugin for PluginAiProxy {
         upstream_request.remove_header("Accept-Encoding");
         // Do not forward client credentials to the LLM provider; provider
         // auth comes from auth.header below (documented APISIX difference —
-        // APISIX forwards client headers and overlays auth on top).
+        // APISIX forwards client headers and overlays auth on top). Strip
+        // every standard credential carrier, not just Authorization:
+        // cookies and proxy credentials are equally client secrets that a
+        // third-party provider must never receive.
         upstream_request.remove_header("Authorization");
+        upstream_request.remove_header("Proxy-Authorization");
+        upstream_request.remove_header("Cookie");
 
         if self.provider == Provider::Anthropic
             && !self
@@ -649,7 +654,11 @@ mod tests {
             "mock-route"
         }
 
-        fn select_upstream(&self, _session: &mut Session) -> ProxyResult<UpstreamSelection> {
+        fn select_upstream(
+            &self,
+            _session: &mut Session,
+            _excluded: &[std::net::SocketAddr],
+        ) -> ProxyResult<UpstreamSelection> {
             unimplemented!("not needed for ownership tests")
         }
 
@@ -804,6 +813,14 @@ mod tests {
         );
         assert!(!peer.options.verify_cert);
 
+        // Client credential carriers present on the upstream request must
+        // not reach the provider (only the provider's own auth is added).
+        upstream_request
+            .insert_header("Cookie", "session=client-secret")
+            .unwrap();
+        upstream_request
+            .insert_header("Proxy-Authorization", "Basic client-proxy-creds")
+            .unwrap();
         first
             .upstream_request_filter(&mut session, &mut upstream_request, &mut ctx)
             .await
@@ -812,6 +829,17 @@ mod tests {
         assert_eq!(
             upstream_request.headers.get("Authorization").unwrap(),
             "Bearer first-key"
+        );
+        assert!(
+            upstream_request.headers.get("Cookie").is_none(),
+            "client Cookie must not be forwarded to the provider"
+        );
+        assert!(
+            upstream_request
+                .headers
+                .get("Proxy-Authorization")
+                .is_none(),
+            "client Proxy-Authorization must not be forwarded to the provider"
         );
 
         // ...and does not touch the body stream.

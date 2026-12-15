@@ -327,30 +327,50 @@ impl<V> Shard<V> {
     }
 
     /// Admit `key` under the shared bounded-shard admission policy and
-    /// return the entry for its storage slot.
+    /// return its storage slot plus whether this call inserted it.
     ///
     /// Extant entries never trigger a sweep and always keep their slot. A new
     /// key gets one budgeted sweep when the shard is full, then either a
     /// regular slot or the stable overflow bucket (`overflow_key`) it shares
-    /// with other overflowed keys. The caller decides what the entry holds on
-    /// first use (limiters never evict live state into another key).
-    pub(crate) fn admit(
+    /// with other overflowed keys. `init` runs only when this call creates
+    /// the slot (limiters never evict live state into another key).
+    ///
+    /// The extant-key path is the hot path (limiter keys repeat per
+    /// request): it must not allocate the key `String` the previous
+    /// `entry(key.to_string())` shape allocated — and discarded — on every
+    /// hit, and it skips the sweep check entirely.
+    pub(crate) fn admit_with(
         &mut self,
         key: &str,
         overflow_key: &str,
         sweep: impl FnOnce(&mut Self),
-    ) -> Entry<'_, String, V> {
-        let new_key = !self.entries.contains_key(key);
-        if new_key && self.entries.len() >= PER_SHARD_REGULAR_MAX {
+        init: impl FnOnce() -> V,
+    ) -> (&mut V, bool) {
+        if self.entries.contains_key(key) {
+            self.touch(key);
+            let value = self.entries.get_mut(key).expect("contains checked above");
+            return (value, false);
+        }
+        if self.entries.len() >= PER_SHARD_REGULAR_MAX {
             sweep(self);
         }
-        let storage_key = if !new_key || self.entries.len() < PER_SHARD_REGULAR_MAX {
-            key.to_string()
+        let storage_key = if self.entries.len() < PER_SHARD_REGULAR_MAX {
+            key
         } else {
-            overflow_key.to_string()
+            overflow_key
         };
-        self.touch(&storage_key);
-        self.entries.entry(storage_key)
+        self.touch(storage_key);
+        if self.entries.contains_key(storage_key) {
+            let value = self
+                .entries
+                .get_mut(storage_key)
+                .expect("contains checked above");
+            return (value, false);
+        }
+        match self.entries.entry(storage_key.to_string()) {
+            Entry::Occupied(slot) => (slot.into_mut(), false),
+            Entry::Vacant(slot) => (slot.insert(init()), true),
+        }
     }
 }
 
@@ -398,11 +418,12 @@ mod tests {
     fn fill_shard(shard: &mut Shard<u32>, n: usize) {
         for i in 0..n {
             let key = i.to_string();
-            shard
-                .admit(&key, TEST_OVERFLOW, |_| {
-                    panic!("below capacity no sweep runs")
-                })
-                .or_insert(i as u32);
+            shard.admit_with(
+                &key,
+                TEST_OVERFLOW,
+                |_| panic!("below capacity no sweep runs"),
+                || i as u32,
+            );
         }
     }
 
@@ -413,21 +434,24 @@ mod tests {
 
         // The sweep evicts nothing, so a new key lands in the overflow bucket.
         let no_evictions = |_: &u32| false;
-        shard
-            .admit("stray-a", TEST_OVERFLOW, |shard| {
-                shard.sweep(no_evictions, SweepMiss::Restore)
-            })
-            .or_insert(1);
+        shard.admit_with(
+            "stray-a",
+            TEST_OVERFLOW,
+            |shard| shard.sweep(no_evictions, SweepMiss::Restore),
+            || 1,
+        );
         assert_eq!(shard.len(), PER_SHARD_REGULAR_MAX + 1);
         assert!(shard.contains_key(TEST_OVERFLOW));
 
         // Further overflowed keys share that one stable entry.
-        match shard.admit("stray-b", TEST_OVERFLOW, |shard| {
-            shard.sweep(no_evictions, SweepMiss::Restore)
-        }) {
-            Entry::Occupied(slot) => assert_eq!(*slot.get(), 1),
-            Entry::Vacant(_) => panic!("overflowed keys must share the stable bucket"),
-        }
+        let (slot, inserted) = shard.admit_with(
+            "stray-b",
+            TEST_OVERFLOW,
+            |shard| shard.sweep(no_evictions, SweepMiss::Restore),
+            || panic!("overflowed keys must share the stable bucket"),
+        );
+        assert!(!inserted);
+        assert_eq!(*slot, 1);
         assert_eq!(shard.len(), PER_SHARD_REGULAR_MAX + 1);
     }
 
@@ -437,12 +461,14 @@ mod tests {
         fill_shard(&mut shard, PER_SHARD_REGULAR_MAX);
         // Every entry is evictable, so the budgeted sweep frees slots and the
         // new key gets a regular slot rather than the overflow bucket.
-        match shard.admit("fresh", TEST_OVERFLOW, |shard| {
-            shard.sweep(|_| true, SweepMiss::Restore)
-        }) {
-            Entry::Vacant(slot) => slot.insert(99),
-            Entry::Occupied(_) => panic!("freed regular slot must be vacant"),
-        };
+        let (slot, inserted) = shard.admit_with(
+            "fresh",
+            TEST_OVERFLOW,
+            |shard| shard.sweep(|_| true, SweepMiss::Restore),
+            || 99,
+        );
+        assert!(inserted, "freed regular slot must be vacant");
+        assert_eq!(*slot, 99);
         assert!(shard.contains_key("fresh"));
         assert!(!shard.contains_key(TEST_OVERFLOW));
     }
@@ -451,10 +477,14 @@ mod tests {
     fn admit_of_existing_key_never_sweeps_even_at_capacity() {
         let mut shard: Shard<u32> = Shard::default();
         fill_shard(&mut shard, PER_SHARD_REGULAR_MAX);
-        match shard.admit("0", TEST_OVERFLOW, |_| panic!("existing keys never sweep")) {
-            Entry::Occupied(slot) => assert_eq!(*slot.get(), 0),
-            Entry::Vacant(_) => panic!("existing key stays in its slot"),
-        }
+        let (slot, inserted) = shard.admit_with(
+            "0",
+            TEST_OVERFLOW,
+            |_| panic!("existing keys never sweep"),
+            || panic!("existing key stays in its slot"),
+        );
+        assert!(!inserted);
+        assert_eq!(*slot, 0);
         assert_eq!(shard.len(), PER_SHARD_REGULAR_MAX);
     }
 

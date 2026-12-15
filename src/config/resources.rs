@@ -67,6 +67,42 @@ pub struct Route {
     pub enable_websocket: bool,
 }
 
+/// Validate one route URI pattern against the matchit syntax the router
+/// compiles to. Supported segments: literals, whole-segment `{name}`
+/// params, a final `{*name}` catch-all, and the APISIX trailing `/*`
+/// form (converted to `{*path_splat}` at router build). Embedded params
+/// (`img{id}.png`) and bare `*` elsewhere are rejected with a named error.
+fn validate_uri_pattern(uri: &str) -> Result<(), ValidationError> {
+    if !uri.starts_with('/') {
+        return Err(ValidationError::new("uri_must_start_with_slash"));
+    }
+    let segments: Vec<&str> = uri[1..].split('/').collect();
+    let last = segments.len().saturating_sub(1);
+    for (idx, seg) in segments.iter().enumerate() {
+        if seg.is_empty() {
+            continue;
+        }
+        let is_catchall = seg.starts_with("{*") && seg.ends_with('}');
+        if seg.contains('*') && !is_catchall && !(*seg == "*" && idx == last) {
+            return Err(ValidationError::new("unsupported_uri_wildcard"));
+        }
+        if seg.contains('{') || seg.contains('}') {
+            let inner = seg
+                .strip_prefix('{')
+                .and_then(|s| s.strip_suffix('}'))
+                .filter(|inner| !inner.contains(['{', '}']));
+            let name_ok = inner.is_some_and(|inner| {
+                let name = inner.strip_prefix('*').unwrap_or(inner);
+                !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+            });
+            if !name_ok || (is_catchall && idx != last) {
+                return Err(ValidationError::new("unsupported_uri_param"));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Route {
     fn validate(&self) -> Result<(), ValidationError> {
         if self.uri.is_none() && self.uris.is_empty() {
@@ -80,6 +116,14 @@ impl Route {
         }
         if self.host.is_some() && !self.hosts.is_empty() {
             return Err(ValidationError::new("host_and_hosts_mutually_exclusive"));
+        }
+
+        // URI patterns must be matchit-compatible (or the convertible
+        // trailing `/*` APISIX form). Rejecting unsupported syntax here
+        // gives an immediate per-resource error instead of a matchit
+        // insert failure that blocks the whole candidate graph at compile.
+        for pattern in self.uri.iter().chain(self.uris.iter()) {
+            validate_uri_pattern(pattern)?;
         }
 
         if self.upstream_id.is_none() && self.service_id.is_none() && self.upstream.is_none() {
@@ -398,6 +442,7 @@ impl ActiveCheck {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Validate)]
+#[validate(schema(function = "Health::validate"))]
 pub struct Health {
     #[serde(default = "Health::default_interval")]
     #[validate(range(min = 1))]
@@ -410,6 +455,12 @@ pub struct Health {
 }
 
 impl Health {
+    fn validate(&self) -> Result<(), ValidationError> {
+        // Same bar as passive statuses: non-empty, in range, deduplicated.
+        // An out-of-range or duplicated list previously passed validation
+        // and then never (or unpredictably) matched a probe response.
+        validate_passive_statuses(&self.http_statuses)
+    }
     fn default_interval() -> u32 {
         1
     }

@@ -59,6 +59,13 @@ struct PluginConfig {
     expires: u64,
     #[serde(default = "PluginConfig::default_name")]
     name: String,
+    /// Whether to emit the cookie `Secure` attribute. `None` derives it
+    /// from the request scheme (Secure on TLS termination at this gateway).
+    /// Hardcoding Secure broke every POST behind a TLS-terminating load
+    /// balancer, where the browser never stores the cookie over the
+    /// gateway's plain-HTTP hop; operators in that topology set `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    secure: Option<bool>,
 }
 
 impl PluginConfig {
@@ -91,11 +98,15 @@ struct CsrfToken {
 
 /// Build the CSRF cookie value string with security attributes.
 ///
-/// `Secure` is included so the cookie is only sent over HTTPS in production.
+/// `Secure` reflects the effective `secure` decision (config override or
+/// request scheme): a browser will not store a `Secure` cookie received
+/// over plain HTTP, so unconditional Secure silently breaks the
+/// double-submit flow behind TLS-terminating proxies.
 /// `HttpOnly` is intentionally omitted because the double-submit pattern requires
 /// JavaScript to read the token and resend it in a header.
-fn build_cookie_value(name: &str, token: &str, expires: u64) -> String {
-    format!("{name}={token}; Path=/; SameSite=Lax; Max-Age={expires}; Secure")
+fn build_cookie_value(name: &str, token: &str, expires: u64, secure: bool) -> String {
+    let secure_attr = if secure { "; Secure" } else { "" };
+    format!("{name}={token}; Path=/; SameSite=Lax; Max-Age={expires}{secure_attr}")
 }
 
 pub struct PluginCsrf {
@@ -148,7 +159,7 @@ impl PluginCsrf {
     ///
     /// Uses `append_header` so that any `Set-Cookie` headers already produced by the
     /// upstream are preserved rather than overwritten.
-    fn set_csrf_cookie(&self, upstream_response: &mut ResponseHeader) -> Result<()> {
+    fn set_csrf_cookie(&self, upstream_response: &mut ResponseHeader, secure: bool) -> Result<()> {
         // Generate token, handle potential errors gracefully
         let Some(csrf_token) = self.gen_token_string() else {
             log::error!("Failed to generate CSRF token");
@@ -158,7 +169,8 @@ impl PluginCsrf {
         // Set the CSRF cookie with security attributes
         // Note: HttpOnly is intentionally NOT set because JavaScript needs to read this
         // for the double-submit pattern (sending it in both cookie and header)
-        let cookie_val = build_cookie_value(&self.config.name, &csrf_token, self.config.expires);
+        let cookie_val =
+            build_cookie_value(&self.config.name, &csrf_token, self.config.expires, secure);
 
         upstream_response.append_header(header::SET_COOKIE, cookie_val)?;
         Ok(())
@@ -276,11 +288,15 @@ impl ProxyPlugin for PluginCsrf {
 
     async fn response_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         upstream_response: &mut ResponseHeader,
         _ctx: &mut ProxyContext,
     ) -> Result<()> {
-        self.set_csrf_cookie(upstream_response)
+        let secure = self
+            .config
+            .secure
+            .unwrap_or_else(|| request::session_is_tls(session));
+        self.set_csrf_cookie(upstream_response, secure)
     }
 }
 
@@ -296,6 +312,7 @@ mod tests {
                 key: "unit-test-key".to_string(),
                 expires,
                 name: "csrf-token".to_string(),
+                secure: None,
             },
         }
     }
@@ -420,11 +437,15 @@ mod tests {
 
     #[test]
     fn csrf_cookie_contains_secure_attribute() {
-        let cookie = build_cookie_value("csrf-token", "dummy-token", 7200);
+        let cookie = build_cookie_value("csrf-token", "dummy-token", 7200, true);
         assert!(
             cookie.contains("Secure"),
             "CSRF cookie should contain the Secure attribute, got: {cookie}"
         );
+        // Plain-HTTP effective decision (TLS terminated upstream of the
+        // gateway) must omit Secure or browsers drop the cookie entirely.
+        let plain = build_cookie_value("csrf-token", "dummy-token", 7200, false);
+        assert!(!plain.contains("Secure"), "got: {plain}");
     }
 
     #[test]
@@ -435,7 +456,9 @@ mod tests {
         resp.append_header(header::SET_COOKIE, "session=abc")
             .expect("append session cookie");
 
-        plugin.set_csrf_cookie(&mut resp).expect("set csrf cookie");
+        plugin
+            .set_csrf_cookie(&mut resp, true)
+            .expect("set csrf cookie");
 
         let set_cookies: Vec<String> = resp
             .as_owned_parts()

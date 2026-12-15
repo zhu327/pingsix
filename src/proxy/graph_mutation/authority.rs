@@ -251,7 +251,7 @@ impl ConfigurationGraph {
             &self.inner.defaults,
             &self.inner.resolver,
         )?;
-        let snapshot = RuntimeSnapshot::compile(candidate, 0)?;
+        let snapshot = RuntimeSnapshot::compile_reusing(candidate, 0, &previous)?;
         let published = self.inner.runtime.publish(snapshot)?;
         self.inner.status.mark_ready(status::ConfigSource::Yaml);
         Ok(published)
@@ -338,8 +338,18 @@ impl ConfigurationGraph {
         // normalize the body `id` before validation, persistence, and every
         // later read, so Admin GET/LIST and the runtime can never disagree
         // about which resource this is.
-        let body_id = value.get("id").and_then(|v| v.as_str());
-        if body_id != Some(key.id.as_str()) {
+        // A resource document must be a JSON object. Indexing a non-object
+        // `value["id"]` panics in serde_json, so reject by shape first.
+        let Some(obj) = value.as_object_mut() else {
+            return Err(GraphError::InvalidResource {
+                key: key.clone(),
+                source: ProxyError::validation_error(
+                    "resource body must be a JSON object".to_string(),
+                ),
+            });
+        };
+        let body_id = obj.get("id").and_then(|v| v.as_str()).map(str::to_owned);
+        if body_id.as_deref() != Some(key.id.as_str()) {
             if let Some(body_id) = body_id.filter(|s| !s.is_empty()) {
                 log::warn!(
                     "Admin PUT {}: body id '{body_id}' ignored; path id '{}' is authoritative",
@@ -347,7 +357,7 @@ impl ConfigurationGraph {
                     key.id
                 );
             }
-            value["id"] = serde_json::Value::String(key.id.clone());
+            obj.insert("id".to_string(), serde_json::Value::String(key.id.clone()));
         }
 
         if contains_redaction_sentinel(&value) {
@@ -371,10 +381,19 @@ impl ConfigurationGraph {
 
         let stored =
             encrypt_for_storage(key.kind, &mut value, &self.inner.keyring).map_err(|source| {
-                GraphError::Secret {
-                    key: key.clone(),
-                    operation: SecretOperation::Encrypt,
-                    source,
+                match source {
+                    // Client-supplied invalid secret input (e.g. a forged
+                    // `$pingsix-enc:` prefix) is a 400 validation failure, not
+                    // a 500 server keyring fault.
+                    source @ ProxyError::Validation(_) => GraphError::InvalidResource {
+                        key: key.clone(),
+                        source,
+                    },
+                    source => GraphError::Secret {
+                        key: key.clone(),
+                        operation: SecretOperation::Encrypt,
+                        source,
+                    },
                 }
             })?;
 

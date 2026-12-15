@@ -22,11 +22,11 @@ pub fn match_apisix_vars(session: &mut Session, vars: &[Vec<String>]) -> bool {
         let op = &v[1];
         let val = &v[2];
 
-        let actual_val = if let Some(header_name) = var_name.strip_prefix("http_") {
-            request_selector_key(session, &UpstreamHashOn::HEAD, header_name)
-        } else {
-            request_selector_key(session, &UpstreamHashOn::VARS, var_name)
-        };
+        // `http_x_user_type` (nginx/APISIX spelling) must resolve to the
+        // `X-User-Type` header: `resolve_var` normalizes underscores after
+        // the `http_` prefix to hyphens. Looking the header up literally
+        // under `HEAD` would never match a real header.
+        let actual_val = request_selector_key(session, &UpstreamHashOn::VARS, var_name);
 
         match op.as_str() {
             "==" => {
@@ -64,6 +64,10 @@ mod tests {
     #[tokio::test]
     async fn http_header_eq_hit_and_miss() {
         let mut session = make_session("/any", &[("x-user-type", "beta")]).await;
+        // nginx spelling with underscores must normalize to hyphens.
+        let hit = vec![vec!["http_x_user_type".into(), "==".into(), "beta".into()]];
+        assert!(match_apisix_vars(&mut session, &hit));
+
         let hit = vec![vec!["http_x-user-type".into(), "==".into(), "beta".into()]];
         assert!(match_apisix_vars(&mut session, &hit));
 

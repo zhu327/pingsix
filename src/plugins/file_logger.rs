@@ -581,12 +581,11 @@ impl BodyBuffer {
 }
 
 /// Returns the mutable body buffer stored under `key`, creating it on first use.
+/// Steady state (per chunk) is the single-probe hit path of
+/// `ProxyContext::get_or_insert_with`; the previous get + get_mut shape
+/// probed the map twice per chunk.
 fn body_buffer<'a>(ctx: &'a mut ProxyContext, key: &str) -> &'a mut BodyBuffer {
-    if ctx.get::<BodyBuffer>(key).is_none() {
-        ctx.set(key, BodyBuffer::default());
-    }
-    ctx.get_mut::<BodyBuffer>(key)
-        .expect("body buffer was just inserted")
+    ctx.get_or_insert_with(key, BodyBuffer::default)
 }
 
 /// Takes the body buffer out of the context and removes the context entry.
@@ -747,9 +746,17 @@ fn resolve_log_var_into(
                 push_escaped(output, &redact_query(query, redact_query_params));
             }
         }
-        "http_host" => push_escaped(output, session.req_header().uri.host().unwrap_or_default()),
+        // `$http_host` is the Host header verbatim; `uri.host()` is empty
+        // for origin-form requests, which is how HTTP/1.1 clients send it.
+        "http_host" => push_escaped(
+            output,
+            request::get_req_header_value(session.req_header(), "host").unwrap_or_default(),
+        ),
+        // nginx `$request_time` is seconds with millisecond precision,
+        // matching the JSON path above (which reports seconds) - not a
+        // raw millisecond count.
         "request_time" => {
-            let _ = write!(output, "{}", ctx.elapsed_ms());
+            let _ = write!(output, "{:.3}", ctx.elapsed_ms_f64() / 1_000.0);
         }
         "http_user_agent" => push_escaped(
             output,

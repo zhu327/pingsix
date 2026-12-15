@@ -475,14 +475,8 @@ impl ProxyPlugin for PluginRequestValidation {
         // Swallow the chunk into the per-request buffer; nothing reaches the
         // upstream until validation passes.
         if let Some(chunk) = body.take() {
-            let buffer = ctx
-                .vars
-                .get_or_insert_with(Default::default)
-                .entry(CTX_KEY_BODY_BUFFER.to_string())
-                .or_insert_with(|| Box::new(BytesMut::new()));
-            let buffer = buffer
-                .downcast_mut::<BytesMut>()
-                .expect("request-validation body buffer");
+            // Borrowed-key hit path: no per-chunk `to_string()` allocation.
+            let buffer = ctx.get_or_insert_with(CTX_KEY_BODY_BUFFER, BytesMut::new);
             buffer.extend_from_slice(&chunk);
 
             if buffer.len() as u64 > self.compiled.max_req_body_size {

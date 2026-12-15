@@ -302,6 +302,7 @@ fn parse_encrypt_attr(field: &syn::Field) -> Result<Option<EncryptKind>> {
         }
         // Bare `#[encrypt]` → leaf. `#[encrypt(nested)]` → nested.
         if matches!(attr.meta, syn::Meta::Path(_)) {
+            validate_leaf_type(field)?;
             found = Some(EncryptKind::Leaf);
             continue;
         }
@@ -324,10 +325,58 @@ fn parse_encrypt_attr(field: &syn::Field) -> Result<Option<EncryptKind>> {
                 ty: Box::new(field.ty.clone()),
             },
             Some("plugins") => EncryptKind::Plugins,
-            _ => EncryptKind::Leaf,
+            _ => {
+                validate_leaf_type(field)?;
+                EncryptKind::Leaf
+            }
         });
     }
     Ok(found)
+}
+
+/// Leaf `#[encrypt]` fields serialize as JSON strings (or string arrays);
+/// the runtime transform only handles those shapes. Reject other types at
+/// compile time so a struct/object field cannot be marked leaf-encrypted
+/// and silently stored in plaintext.
+fn validate_leaf_type(field: &syn::Field) -> Result<()> {
+    fn last_segment(ty: &Type) -> Option<(&syn::Ident, &PathArguments)> {
+        let Type::Path(path) = ty else {
+            return None;
+        };
+        let seg = path.path.segments.last()?;
+        Some((&seg.ident, &seg.arguments))
+    }
+    fn generic_arg(ty: &Type) -> Option<&Type> {
+        let (_, args) = last_segment(ty)?;
+        let PathArguments::AngleBracketed(args) = args else {
+            return None;
+        };
+        args.args.iter().find_map(|arg| match arg {
+            GenericArgument::Type(inner) => Some(inner),
+            _ => None,
+        })
+    }
+    fn is_string(ty: &Type) -> bool {
+        matches!(last_segment(ty), Some((ident, PathArguments::None)) if *ident == "String")
+    }
+    fn is_string_vec(ty: &Type) -> bool {
+        matches!(last_segment(ty), Some((ident, _)) if *ident == "Vec")
+            && generic_arg(ty).is_some_and(is_string)
+    }
+    let ty = &field.ty;
+    let ok = is_string(ty)
+        || is_string_vec(ty)
+        || (matches!(last_segment(ty), Some((ident, _)) if *ident == "Option")
+            && generic_arg(ty).is_some_and(|inner| is_string(inner) || is_string_vec(inner)));
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::new_spanned(
+            ty,
+            "#[encrypt] leaf fields must be String, Option<String>, Vec<String>, or Option<Vec<String>>; \
+             use #[encrypt(nested)] for struct fields",
+        ))
+    }
 }
 
 /// `Option<T>` → `Some(T)`, otherwise `None`.

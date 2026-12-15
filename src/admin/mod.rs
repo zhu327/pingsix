@@ -16,7 +16,10 @@ use serde::{Deserialize, Serialize};
 use crate::{
     config::{etcd::canonicalize_prefix, Admin, Pingsix},
     core::{constant_time_eq, ProxyError},
-    proxy::graph_mutation::{ConfigurationGraph, GraphError, ResourceKey, ResourceKind},
+    proxy::graph_mutation::{
+        ConfigurationGraph, GraphError, PublicationState, PublicationView, ResourceKey,
+        ResourceKind,
+    },
     utils::response::{CommonErrors, ResponseBuilder},
 };
 
@@ -93,11 +96,18 @@ impl From<GraphError> for ApiError {
             ),
             GraphError::InvalidKey { .. }
             | GraphError::InvalidResource { .. }
-            | GraphError::InvalidCandidate { .. }
-            | GraphError::Secret { .. } => (
+            | GraphError::InvalidCandidate { .. } => (
                 StatusCode::BAD_REQUEST,
                 "validation_failed",
                 "Configuration validation failed",
+            ),
+            // Keyring/encryption faults are server-side misconfiguration,
+            // not client validation errors: retrying with a corrected body
+            // cannot fix them, so they must not surface as 400.
+            GraphError::Secret { .. } => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "secret_operation_failed",
+                "Server failed to process resource secrets",
             ),
             GraphError::Store(_) => (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -207,6 +217,27 @@ impl ApiError {
 type ApiResult<T> = Result<T, ApiError>;
 type ApiResponse = Response<Vec<u8>>;
 type RequestParams = BTreeMap<String, String>;
+
+/// Publication view for a just-committed revision. The registry retains a
+/// bounded history and only evicts settled records (never Pending ones) under
+/// concurrent load, so a missing entry must infer settlement from
+/// `published_revision` rather than panicking or misreporting an already-live
+/// revision as Pending.
+fn publication_view(graph: &ConfigurationGraph, revision: i64) -> PublicationView {
+    graph.publication(revision).unwrap_or_else(|| {
+        let published = graph.published_revision();
+        let state = if published >= revision {
+            PublicationState::Published
+        } else {
+            PublicationState::Pending
+        };
+        PublicationView {
+            state,
+            published_revision: (published > 0).then_some(published),
+            error: None,
+        }
+    })
+}
 
 // Maximum request body size for admin API (1 MB)
 const MAX_BODY_SIZE: usize = 1_048_576;
@@ -331,9 +362,7 @@ impl Handler for ResourceHandler {
         // validation, and the guarded CAS all happen behind the authority.
         let committed = graph.put(key, value).await?;
 
-        let publication = graph
-            .publication(committed.0)
-            .expect("committed revisions are registered before returning");
+        let publication = publication_view(graph, committed.0);
         let body = serde_json::json!({
             "revision": committed.0,
             "committed_revision": committed.0,
@@ -380,9 +409,7 @@ impl Handler for DeleteHandler {
 
         let committed = graph.delete(key).await?;
 
-        let publication = graph
-            .publication(committed.0)
-            .expect("committed revisions are registered before returning");
+        let publication = publication_view(graph, committed.0);
         let body = serde_json::json!({
             "revision": committed.0,
             "committed_revision": committed.0,
@@ -694,6 +721,22 @@ mod tests {
     }
 
     #[test]
+    fn graph_secret_failure_is_server_error_not_validation() {
+        let key = ResourceKey::new(ResourceKind::Route, "r1").unwrap();
+        let response = ApiError::from(GraphError::Secret {
+            key,
+            operation: crate::proxy::graph_mutation::SecretOperation::Decrypt,
+            source: ProxyError::Configuration("no keyring key decrypts value".into()),
+        })
+        .into_response();
+        assert_error_response(
+            response,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "secret_operation_failed",
+        );
+    }
+
+    #[test]
     fn graph_store_failure_returns_safe_machine_readable_error() {
         let response = ApiError::from(GraphError::Store(
             crate::proxy::graph_mutation::StoreError::UnsupportedProtocol,
@@ -704,5 +747,40 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE,
             "store_unavailable",
         );
+    }
+
+    #[test]
+    fn publication_view_infers_settled_state_when_registry_evicted_entry() {
+        use crate::core::status::StatusStore;
+        use crate::proxy::graph_mutation::InMemoryGraphStore;
+        use crate::proxy::runtime::RuntimeStore;
+        use crate::proxy::upstream::health_check::SharedHealthCheckService;
+        use crate::utils::encryption::KeyringService;
+
+        let store = Arc::new(InMemoryGraphStore::new());
+        let status = Arc::new(StatusStore::new());
+        let health_check = Arc::new(SharedHealthCheckService::new());
+        let runtime = Arc::new(RuntimeStore::with_state(status.clone(), health_check));
+        let resolver = crate::proxy::upstream::discovery::build_resolver_for_state().unwrap();
+        let graph = ConfigurationGraph::with_state(
+            store,
+            status.clone(),
+            runtime,
+            crate::config::EffectiveDefaults::default(),
+            Arc::new(KeyringService::disabled()),
+            resolver,
+        );
+
+        // Nothing published yet and revision not in registry: Pending, no published_revision.
+        let pending = publication_view(&graph, 5);
+        assert_eq!(pending.state, PublicationState::Pending);
+        assert_eq!(pending.published_revision, None);
+
+        // Once status reflects published_revision >= revision, an evicted entry
+        // must report Published rather than contradicting itself as Pending.
+        status.set_published_revision(10);
+        let settled = publication_view(&graph, 5);
+        assert_eq!(settled.state, PublicationState::Published);
+        assert_eq!(settled.published_revision, Some(10));
     }
 }

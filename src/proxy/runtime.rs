@@ -13,8 +13,8 @@ use arc_swap::ArcSwap;
 use crate::{
     config,
     core::{
-        status::StatusStore, HealthCheckFingerprint, HealthCheckSpec, ProxyPluginExecutor,
-        ProxyResult,
+        status::StatusStore, CompiledPluginPipeline, HealthCheckFingerprint, HealthCheckSpec,
+        ProxyPluginExecutor, ProxyResult,
     },
 };
 
@@ -40,7 +40,19 @@ pub struct RuntimeSnapshot {
     pub ssls: Arc<HashMap<String, Arc<ProxySSL>>>,
     pub route_matcher: Arc<RouteMatcher>,
     pub global_plugins: Arc<ProxyPluginExecutor>,
+    /// Global-rules + empty-route pipeline, precompiled so unmatched
+    /// requests clone one `Arc` instead of composing a pipeline per request.
+    pub global_pipeline: Arc<CompiledPluginPipeline>,
     pub ssl_matcher: Arc<SslMatcher>,
+}
+
+/// Whether two id-keyed resource maps hold `Arc`-identical entries for
+/// exactly the same ids (the control-plane plan's reuse outcome).
+fn same_arc_map<T>(current: &HashMap<String, Arc<T>>, previous: &HashMap<String, Arc<T>>) -> bool {
+    current.len() == previous.len()
+        && current
+            .iter()
+            .all(|(id, value)| previous.get(id).is_some_and(|old| Arc::ptr_eq(value, old)))
 }
 
 impl RuntimeSnapshot {
@@ -54,22 +66,70 @@ impl RuntimeSnapshot {
             ssls: Arc::new(HashMap::new()),
             route_matcher: Arc::new(RouteMatcher::default()),
             global_plugins: ProxyPluginExecutor::default_shared(),
+            global_pipeline: CompiledPluginPipeline::empty(),
             ssl_matcher: Arc::new(SslMatcher::default()),
         }
     }
 
     /// Sole construction path for published runtime state.
     pub fn compile(candidate: CandidateSnapshot, revision: i64) -> ProxyResult<Self> {
+        Self::compile_inner(candidate, revision, None)
+    }
+
+    /// Compile reusing the previous snapshot's matcher/global-executor
+    /// `Arc`s when every contributing resource is `Arc`-identical to the
+    /// previous snapshot's. The control-plane plan already reuses unchanged
+    /// per-resource objects; this extends that reuse to the derived
+    /// matcher structures, whose full rebuild is O(routes) even for a
+    /// single-route change.
+    pub(crate) fn compile_reusing(
+        candidate: CandidateSnapshot,
+        revision: i64,
+        previous: &RuntimeSnapshot,
+    ) -> ProxyResult<Self> {
+        Self::compile_inner(candidate, revision, Some(previous))
+    }
+
+    fn compile_inner(
+        candidate: CandidateSnapshot,
+        revision: i64,
+        previous: Option<&RuntimeSnapshot>,
+    ) -> ProxyResult<Self> {
         let routes = Arc::new(candidate.routes);
         let upstreams = Arc::new(candidate.upstreams);
         let services = Arc::new(candidate.services);
         let global_rules = Arc::new(candidate.global_rules);
         let ssls = Arc::new(candidate.ssls);
-        let global_plugins = build_global_plugin_executor(&global_rules);
-        // Preflight fallback eligibility (global CORS) is compiled into the
-        // matcher so the request path never inspects plugin names.
-        let route_matcher = Arc::new(RouteMatcher::build(&routes, &global_plugins)?);
-        let ssl_matcher = Arc::new(SslMatcher::build(&ssls)?);
+        let (global_plugins, global_pipeline) =
+            match previous.filter(|previous| same_arc_map(&global_rules, &previous.global_rules)) {
+                Some(previous) => (
+                    previous.global_plugins.clone(),
+                    previous.global_pipeline.clone(),
+                ),
+                None => {
+                    let plugins = build_global_plugin_executor(&global_rules);
+                    let pipeline = Arc::new(CompiledPluginPipeline::new(
+                        plugins.clone(),
+                        ProxyPluginExecutor::default_shared(),
+                    ));
+                    (plugins, pipeline)
+                }
+            };
+        // Each `MatchedRoute` in the matcher precompiles `global_plugins` +
+        // the route's plugins, and the matcher also bakes in global CORS
+        // preflight eligibility. Reuse is therefore valid iff both the route
+        // map and `global_plugins` are `Arc`-identical to the previous snapshot.
+        let route_matcher = match previous.filter(|previous| {
+            same_arc_map(&routes, &previous.routes)
+                && Arc::ptr_eq(&global_plugins, &previous.global_plugins)
+        }) {
+            Some(previous) => previous.route_matcher.clone(),
+            None => Arc::new(RouteMatcher::build(&routes, &global_plugins)?),
+        };
+        let ssl_matcher = match previous.filter(|previous| same_arc_map(&ssls, &previous.ssls)) {
+            Some(previous) => previous.ssl_matcher.clone(),
+            None => Arc::new(SslMatcher::build(&ssls)?),
+        };
 
         Ok(Self {
             revision,
@@ -80,6 +140,7 @@ impl RuntimeSnapshot {
             ssls,
             route_matcher,
             global_plugins,
+            global_pipeline,
             ssl_matcher,
         })
     }
@@ -251,6 +312,24 @@ impl RuntimeStore {
     /// checks keep running until after snapshot commit.
     pub fn publish(&self, snapshot: RuntimeSnapshot) -> ProxyResult<Arc<RuntimeSnapshot>> {
         let _guard = self.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Fast path: when every health-check-bearing resource map is
+        // `Arc`-identical to the currently published snapshot, the desired
+        // health-check set is exactly the active one (reconciled by the
+        // previous publish under this same lock) — skip the full
+        // collect + fingerprint scan and just store the new revision.
+        {
+            let previous = self.current.load_full();
+            if same_arc_map(&snapshot.upstreams, &previous.upstreams)
+                && same_arc_map(&snapshot.services, &previous.services)
+                && same_arc_map(&snapshot.routes, &previous.routes)
+                && same_arc_map(&snapshot.global_rules, &previous.global_rules)
+            {
+                let snapshot = Arc::new(snapshot);
+                self.current.store(snapshot.clone());
+                self.status.set_published_revision(snapshot.revision);
+                return Ok(snapshot);
+            }
+        }
         let desired = collect_health_checks(&snapshot);
         let mut active = self.health_checks.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -404,9 +483,10 @@ mod tests {
     ) {
         use crate::proxy::control_plane::CandidateSnapshot;
         let previous = store.load();
-        let snap = RuntimeSnapshot::compile(
+        let snap = RuntimeSnapshot::compile_reusing(
             CandidateSnapshot::build_against(set.clone(), &previous).unwrap(),
             revision,
+            &previous,
         )
         .unwrap();
         store.publish(snap).unwrap();
@@ -432,6 +512,78 @@ mod tests {
             .health_check_generation("upstream/u1")
             .expect("hc still registered");
         assert_eq!(gen1, gen2);
+    }
+
+    #[test]
+    fn compile_reusing_reuses_matcher_when_routes_and_globals_unchanged() {
+        use crate::proxy::control_plane::{CandidateSnapshot, ResourceConfigSet};
+
+        let mut set = ResourceConfigSet::default();
+        set.upstreams
+            .insert("u1".into(), upstream("u1", "10.0.0.1:80"));
+        set.routes
+            .insert("r1".into(), route_with_upstream_id("r1", "/", "u1"));
+        let previous =
+            RuntimeSnapshot::compile(CandidateSnapshot::build(set.clone()).unwrap(), 1).unwrap();
+
+        // Identical configuration compiled against the previous snapshot:
+        // every resource is Arc-reused, so the derived matcher/global
+        // executor Arcs must be reused too instead of rebuilt.
+        let candidate = CandidateSnapshot::build_against(set.clone(), &previous).unwrap();
+        let reused = RuntimeSnapshot::compile_reusing(candidate, 2, &previous).unwrap();
+        assert!(Arc::ptr_eq(&previous.route_matcher, &reused.route_matcher));
+        assert!(Arc::ptr_eq(
+            &previous.global_plugins,
+            &reused.global_plugins
+        ));
+        assert!(Arc::ptr_eq(
+            &previous.global_pipeline,
+            &reused.global_pipeline
+        ));
+        assert!(Arc::ptr_eq(&previous.ssl_matcher, &reused.ssl_matcher));
+
+        // Changing global rules without changing routes must rebuild the
+        // matcher so matched routes pick up the new global plugin pipeline.
+        let mut with_global = set.clone();
+        with_global.global_rules.insert(
+            "g1".into(),
+            config::GlobalRule {
+                id: "g1".into(),
+                plugins: HashMap::from([(
+                    "request-id".to_string(),
+                    serde_json::json!({ "header_name": "X-Global-Id" }),
+                )]),
+            },
+        );
+        let candidate = CandidateSnapshot::build_against(with_global, &previous).unwrap();
+        let after_global = RuntimeSnapshot::compile_reusing(candidate, 3, &previous).unwrap();
+        assert!(!Arc::ptr_eq(
+            &previous.global_plugins,
+            &after_global.global_plugins
+        ));
+        assert!(!Arc::ptr_eq(
+            &previous.route_matcher,
+            &after_global.route_matcher
+        ));
+        let (_, matched) = after_global
+            .route_matcher
+            .match_host_uri_method(None, "/", "GET")
+            .expect("route matches");
+        assert!(
+            !matched.pipeline.active_phases().is_empty(),
+            "matched route pipeline must reflect newly added global rule"
+        );
+
+        // Changing one route rebuilds the matcher (routes are no longer
+        // Arc-identical as a set).
+        set.routes
+            .insert("r1".into(), route_with_upstream_id("r1", "/v2", "u1"));
+        let candidate = CandidateSnapshot::build_against(set, &previous).unwrap();
+        let rebuilt = RuntimeSnapshot::compile_reusing(candidate, 4, &previous).unwrap();
+        assert!(!Arc::ptr_eq(
+            &previous.route_matcher,
+            &rebuilt.route_matcher
+        ));
     }
 
     #[test]

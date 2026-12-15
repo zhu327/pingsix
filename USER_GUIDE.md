@@ -29,7 +29,7 @@ PingSIX is a high-performance API gateway built with Rust, designed for modern c
 - **High Performance**: Built with Rust and Tokio for exceptional throughput and low latency
 - **Dynamic Configuration**: Real-time configuration updates via etcd integration
 - **Flexible Routing**: Advanced request matching based on host, path, methods, and priorities
-- **Rich Plugin Ecosystem**: 28 built-in plugins for authentication, rate limiting, compression, and more
+- **Rich Plugin Ecosystem**: 29 built-in plugins for authentication, rate limiting, compression, and more
 - **Health Checking**: Active health checks for upstream services
 - **Observability**: Built-in Prometheus metrics and Sentry integration
 - **Admin API**: RESTful API for dynamic configuration management
@@ -358,13 +358,16 @@ The published Dockerfile targets a single architecture (the builder host). Multi
 The PingSIX Docker image includes:
 
 - **Multi-stage build**: Optimized build process with dependency caching
-- **Minimal runtime**: Based on Debian Bookworm Slim for security and size
+- **Minimal runtime**: Based on Debian Trixie Slim for security and size
 - **Non-root user**: Runs as `pingsix` user for enhanced security
 - **Pre-configured directories**: Logging and runtime directories with proper permissions
 - **Exposed ports**: 8080 (HTTP proxy), 7085 (status/readiness), 9091 (Prometheus).
   The image binds status to `0.0.0.0:7085` so Kubernetes `httpGet` probes work.
   Override back to loopback only if probes use `exec`. Admin is not enabled in the
-  default image config.
+  default image config. Note the shipped `config.yaml` binds Prometheus to
+  container loopback (`127.0.0.1:9091`); publishing `-p 9091:9091` only reaches
+  it after you rebind `prometheus.address` to `0.0.0.0` in your mounted config
+  (the scrape examples below use that binding).
 
 ### Running PingSIX with Docker
 
@@ -1022,9 +1025,6 @@ uri: /api/users/{id}/posts    # Matches /api/users/123/posts
 uri: /static/{*filepath}      # Matches /static/css/style.css, captures filepath=css/style.css
 uri: /{*path}                 # Matches any path
 
-# Parameter with suffix
-uri: /images/img{id}.png      # Matches /images/img123.png, captures id=123
-
 # Multiple URIs with different patterns
 uris: ["/api/v1/users/{id}", "/api/v2/users/{user_id}"]
 ```
@@ -1033,6 +1033,7 @@ uris: ["/api/v1/users/{id}", "/api/v2/users/{user_id}"]
 - A route must have at least one URI pattern defined, using either the `uri` field for a single pattern or the `uris` field for multiple patterns.
 - Use `{parameter_name}` for named parameters that capture a single path segment.
 - Use `{*parameter_name}` for catch-all parameters that capture the remaining path.
+- A trailing `/*` is also accepted as a catch-all. Parameters must occupy a whole path segment; embedded parameters such as `/images/img{id}.png` are rejected at validation.
 - Catch-all parameters must be at the end of the path.
 - Only one parameter is allowed per path segment.
 - Static routes have higher priority than dynamic routes.
@@ -1323,7 +1324,7 @@ upstreams:
   maps onto Pingora's per-peer idle timeout: how long an idle upstream
   connection stays reusable before it is closed. Lower it for fast-churning
   backends, raise it to maximize connection reuse behind slow handshakes.
-- APISIX `size`/`requests` are not part of the schema: Pingora 0.8 does not
+- APISIX `size`/`requests` are not part of the schema: Pingora 0.9 does not
   expose per-upstream pool size or per-connection request caps, and the
   process-global `pingora.upstream_keepalive_pool_size` applies instead.
 
@@ -2269,12 +2270,11 @@ plugins:
   with your own ACL or a management path before enabling it. While disabled, a
   `PURGE` request is treated as an ordinary client request and is forwarded
   upstream.
-- **Client Bypass Header**: A request carrying `X-ByPass-Cache` (any value)
-  skips the shared cache for that request; `Cache-Control: no-cache` (or
-  `no-store`) has the same effect unless `cache_control: false` is set
-  explicitly. These headers are honored on every request and are not
-  authenticated — treat them as a cache-bypass capability available to all
-  clients.
+- **Cache Bypass**: A client-supplied `X-ByPass-Cache` header is **not**
+  honored — clients cannot bypass the shared cache with a header. Bypass is
+  operator-controlled via the `cache_bypass` variable templates (or a
+  request that satisfies them). `Cache-Control: no-cache` (or `no-store`)
+  skips the lookup unless `cache_control: false` is set explicitly.
 
 **Common Use Cases:**
 - CDN-like caching for static assets

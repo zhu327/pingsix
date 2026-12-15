@@ -187,20 +187,78 @@ impl PluginConfig {
             .collect::<ProxyResult<Vec<_>>>()?;
 
         // Structured `add` entries are raw "Name: value" strings; split and
-        // trim them once here instead of on every response.
+        // trim them once here instead of on every response. Entries without
+        // a colon (or with an invalid name/value) fail compilation instead
+        // of being silently dropped.
         let structured_add = match &self.headers {
-            Some(HeadersConfig::Structured { add, .. }) => add
-                .iter()
-                .filter_map(|entry| entry.split_once(':'))
-                .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
-                .collect(),
+            Some(HeadersConfig::Structured { add, .. }) => {
+                let mut entries = Vec::with_capacity(add.len());
+                for entry in add {
+                    let Some((name, value)) = entry.split_once(':') else {
+                        return Err(ProxyError::validation_error(format!(
+                            "response-rewrite structured add entry '{entry}' must be in 'Name: value' form"
+                        )));
+                    };
+                    let (name, value) = (name.trim(), value.trim());
+                    let parsed = crate::plugins::config::validate_header_name_value(
+                        name,
+                        value,
+                        "response-rewrite",
+                    )?;
+                    entries.push((parsed, value.to_string()));
+                }
+                entries
+            }
             _ => Vec::new(),
+        };
+
+        // Pre-parse every configured header name and validate static header
+        // values once here; the response path previously cloned each name
+        // `String` and re-parsed it via `AsHeaderName` per response.
+        let (simple_headers, structured_set, structured_remove) = match &self.headers {
+            Some(HeadersConfig::Simple(map)) => (
+                map.iter()
+                    .map(|(name, value)| {
+                        let parsed = crate::plugins::config::validate_header_name_value(
+                            name,
+                            &value.render(),
+                            "response-rewrite",
+                        )?;
+                        Ok((parsed, value.clone()))
+                    })
+                    .collect::<ProxyResult<Vec<_>>>()?,
+                Vec::new(),
+                Vec::new(),
+            ),
+            Some(HeadersConfig::Structured { set, remove, .. }) => (
+                Vec::new(),
+                set.iter()
+                    .map(|(name, value)| {
+                        let parsed = crate::plugins::config::validate_header_name_value(
+                            name,
+                            &value.render(),
+                            "response-rewrite",
+                        )?;
+                        Ok((parsed, value.clone()))
+                    })
+                    .collect::<ProxyResult<Vec<_>>>()?,
+                remove
+                    .iter()
+                    .map(|name| {
+                        crate::plugins::config::validate_header_name(name, "response-rewrite")
+                    })
+                    .collect::<ProxyResult<Vec<_>>>()?,
+            ),
+            None => (Vec::new(), Vec::new(), Vec::new()),
         };
 
         Ok(Compiled {
             replacement_body,
             filters,
             structured_add,
+            simple_headers,
+            structured_set,
+            structured_remove,
             max_resp_body_size: self.max_resp_body_size,
             keys: ContextKeys {
                 matched: next_instance_ctx_key("pingsix_response_rewrite_matched_"),
@@ -324,8 +382,15 @@ struct Compiled {
     replacement_body: Option<Bytes>,
     /// `(regex, replacement, global)` in configuration order.
     filters: Vec<(regex_bytes::Regex, String, bool)>,
-    /// Structured-header `add` entries pre-split into `(name, value)`.
-    structured_add: Vec<(String, String)>,
+    /// Structured-header `add` entries pre-split into `(name, value)` with
+    /// names parsed once at compile time.
+    structured_add: Vec<(http::HeaderName, String)>,
+    /// Simple-mode headers with names pre-parsed at compile time.
+    simple_headers: Vec<(http::HeaderName, HeaderValue)>,
+    /// Structured-mode `set` headers with names pre-parsed at compile time.
+    structured_set: Vec<(http::HeaderName, HeaderValue)>,
+    /// Structured-mode `remove` names pre-parsed at compile time.
+    structured_remove: Vec<http::HeaderName>,
     max_resp_body_size: u64,
     keys: ContextKeys,
 }
@@ -444,18 +509,14 @@ impl Compiled {
                     self.max_resp_body_size
                 );
             }
-            ctx.set(self.keys.body_too_large.clone(), true);
+            ctx.set(&self.keys.body_too_large, true);
             return;
         }
 
-        let buffer = ctx
-            .vars
-            .get_or_insert_with(Default::default)
-            .entry(self.keys.body_buffer.clone())
-            .or_insert_with(|| Box::new(BytesMut::new()));
-        let buffer = buffer
-            .downcast_mut::<BytesMut>()
-            .expect("response-rewrite body buffer");
+        // `get_or_insert_with` hit path: one borrowed probe per chunk, no
+        // key-string allocation (the previous `entry(key.clone())` allocated
+        // on every chunk).
+        let buffer = ctx.get_or_insert_with(&self.keys.body_buffer, BytesMut::new);
         buffer.extend_from_slice(&chunk);
 
         if !end_of_stream {
@@ -529,10 +590,15 @@ impl PluginResponseRewrite {
         } else {
             Cow::Borrowed("")
         };
+        // Format the node address only when a selected upstream exists.
+        let upstream_addr = ctx
+            .selected
+            .as_ref()
+            .map(|selected| selected.node.to_string());
         Self::expand_template(
             val,
             &remote_addr,
-            ctx.selected.as_ref().map(|selected| selected.node.as_str()),
+            upstream_addr.as_deref(),
             ctx.request_id(),
         )
     }
@@ -668,7 +734,7 @@ impl ProxyPlugin for PluginResponseRewrite {
 
         // 2. Remember the match so the body phase only rewrites responses
         // that passed the vars filter.
-        ctx.set(self.compiled.keys.matched.clone(), true);
+        ctx.set(&self.compiled.keys.matched, true);
 
         // 3. Apply the final status before deciding whether a response is
         // allowed to carry a rewritten body.
@@ -696,7 +762,7 @@ impl ProxyPlugin for PluginResponseRewrite {
                 log::debug!(
                     "response-rewrite: skipping body rewrite (compressed={compressed}, bodyless={bodyless})"
                 );
-                ctx.set(self.compiled.keys.skip_body_rewrite.clone(), true);
+                ctx.set(&self.compiled.keys.skip_body_rewrite, true);
             } else {
                 log::debug!("response-rewrite: clearing body framing/validator headers");
                 clear_body_modified_headers(session.is_http2(), upstream_response)?;
@@ -706,26 +772,26 @@ impl ProxyPlugin for PluginResponseRewrite {
         // 5. Apply header mutations
         if let Some(ref h_cfg) = self.config.headers {
             match h_cfg {
-                HeadersConfig::Simple(headers) => {
-                    for (k, v) in headers {
+                HeadersConfig::Simple(_) => {
+                    for (k, v) in &self.compiled.simple_headers {
                         let rendered = v.render();
                         let val = self.expand_vars(session, ctx, &rendered);
-                        upstream_response.insert_header(k.clone(), val)?;
+                        upstream_response.insert_header(k, val)?;
                     }
                 }
-                HeadersConfig::Structured { set, remove, .. } => {
-                    // APISIX applies add, then set, then remove. `add`
-                    // entries were split/trimmed once at compile time.
+                HeadersConfig::Structured { .. } => {
+                    // APISIX applies add, then set, then remove. All entries
+                    // were split/trimmed/parsed once at compile time.
                     for (k, v) in &self.compiled.structured_add {
                         let val = self.expand_vars(session, ctx, v);
-                        upstream_response.append_header(k.clone(), val)?;
+                        upstream_response.append_header(k, val)?;
                     }
-                    for (k, v) in set {
+                    for (k, v) in &self.compiled.structured_set {
                         let rendered = v.render();
                         let val = self.expand_vars(session, ctx, &rendered);
-                        upstream_response.insert_header(k.clone(), val)?;
+                        upstream_response.insert_header(k, val)?;
                     }
-                    for k in remove {
+                    for k in &self.compiled.structured_remove {
                         upstream_response.remove_header(k);
                     }
                 }
@@ -1048,8 +1114,8 @@ mod tests {
             "filters": [{"regex": "a", "replace": "b"}]
         }));
         let mut ctx = ProxyContext::default();
-        ctx.set(compiled.keys.matched.clone(), true);
-        ctx.set(compiled.keys.skip_body_rewrite.clone(), true);
+        ctx.set(&compiled.keys.matched, true);
+        ctx.set(&compiled.keys.skip_body_rewrite, true);
 
         let mut body = Some(Bytes::from_static(b"gzip-bytes"));
         compiled.process_body_chunk(&mut body, true, &mut ctx);
@@ -1062,7 +1128,7 @@ mod tests {
             "filters": [{"regex": "l+", "replace": "L", "scope": "global"}]
         }));
         let mut ctx = ProxyContext::default();
-        ctx.set(compiled.keys.matched.clone(), true);
+        ctx.set(&compiled.keys.matched, true);
 
         let mut body = Some(Bytes::from_static(b"hel"));
         compiled.process_body_chunk(&mut body, false, &mut ctx);
@@ -1081,7 +1147,7 @@ mod tests {
             "filters": [{"regex": "l+", "replace": "L", "scope": "global"}]
         }));
         let mut ctx = ProxyContext::default();
-        ctx.set(compiled.keys.matched.clone(), true);
+        ctx.set(&compiled.keys.matched, true);
 
         let mut body = Some(Bytes::from_static(b"hel"));
         compiled.process_body_chunk(&mut body, false, &mut ctx);
@@ -1097,7 +1163,7 @@ mod tests {
     fn body_replacement_swallows_original_and_emits_on_end_of_stream() {
         let (_, compiled) = build(serde_json::json!({"body": "replacement"}));
         let mut ctx = ProxyContext::default();
-        ctx.set(compiled.keys.matched.clone(), true);
+        ctx.set(&compiled.keys.matched, true);
 
         let mut body = Some(Bytes::from_static(b"original"));
         compiled.process_body_chunk(&mut body, false, &mut ctx);
@@ -1115,7 +1181,7 @@ mod tests {
             "filters": [{"regex": "foo", "replace": "bar"}]
         }));
         let mut ctx = ProxyContext::default();
-        ctx.set(compiled.keys.matched.clone(), true);
+        ctx.set(&compiled.keys.matched, true);
 
         // Three bytes buffered, stream held open with an empty placeholder.
         let mut body = Some(Bytes::from_static(b"fo"));
@@ -1151,7 +1217,7 @@ mod tests {
             "filters": [{"regex": "foo", "replace": "bar"}]
         }));
         let mut ctx = ProxyContext::default();
-        ctx.set(compiled.keys.matched.clone(), true);
+        ctx.set(&compiled.keys.matched, true);
 
         let mut body = Some(Bytes::from_static(b"fo"));
         compiled.process_body_chunk(&mut body, false, &mut ctx);
@@ -1375,7 +1441,7 @@ mod tests {
 
         // Even with the match marker set, WebSocket frames tunneled as
         // UpgradedBody must be neither replaced, buffered, nor split.
-        ctx.set(plugin.compiled.keys.matched.clone(), true);
+        ctx.set(&plugin.compiled.keys.matched, true);
         let mut frame = Some(Bytes::from_static(&[0x81, 0x02, 0x68, 0x69]));
         plugin
             .response_body_filter(&mut session, &mut frame, false, &mut ctx)
@@ -1387,5 +1453,30 @@ mod tests {
             .response_body_filter(&mut session, &mut close_frame, true, &mut ctx)
             .expect("body filter runs");
         assert_eq!(close_frame, Some(Bytes::from_static(&[0x88, 0x00])));
+    }
+
+    #[test]
+    fn invalid_header_values_rejected_across_all_header_shapes() {
+        for headers in [
+            serde_json::json!({ "X-Bad": "line1\r\nline2" }),
+            serde_json::json!({ "set": { "X-Bad": "line1\nline2" } }),
+            serde_json::json!({ "add": ["X-Bad: line1\r\nline2"] }),
+        ] {
+            let err =
+                super::validate_response_rewrite_config(&serde_json::json!({ "headers": headers }))
+                    .unwrap_err();
+            assert!(
+                err.to_string().contains("invalid value"),
+                "expected invalid value error, got: {err}"
+            );
+        }
+        // Template placeholders remain valid header values.
+        assert!(super::validate_response_rewrite_config(&serde_json::json!({
+            "headers": {
+                "set": { "X-Client": "$remote_addr", "X-Req": "$request_id" },
+                "add": ["X-Upstream: $upstream_addr"]
+            }
+        }))
+        .is_ok());
     }
 }

@@ -31,6 +31,29 @@ impl HeaderValue {
     }
 }
 
+/// Validate and parse a configured header name at plugin-config time so an
+/// invalid name fails the Admin write/candidate build instead of erroring (or
+/// silently misbehaving) on every request.
+pub(crate) fn validate_header_name(name: &str, plugin: &str) -> ProxyResult<http::HeaderName> {
+    http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+        ProxyError::validation_error(format!("{plugin}: invalid header name '{name}'"))
+    })
+}
+
+/// Validate a configured header name/value pair and return the parsed name
+/// (see `validate_header_name`).
+pub(crate) fn validate_header_name_value(
+    name: &str,
+    value: &str,
+    plugin: &str,
+) -> ProxyResult<http::HeaderName> {
+    let parsed = validate_header_name(name, plugin)?;
+    http::HeaderValue::from_str(value).map_err(|_| {
+        ProxyError::validation_error(format!("{plugin}: invalid value for header '{name}'"))
+    })?;
+    Ok(parsed)
+}
+
 /// APISIX `realm` validation shared by the auth plugins: printable ASCII,
 /// 1..=128 characters, no `"` or `\`.
 pub(crate) fn validate_apisix_realm(realm: &str) -> Result<(), ValidationError> {

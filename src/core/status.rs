@@ -69,6 +69,12 @@ struct RuntimeStatusInner {
     awaiting_publish_after_reconnect: bool,
     config_stale_after: Duration,
     fail_readiness_when_stale: bool,
+    /// When true (GatewayRuntime process mode), readiness additionally
+    /// requires the proxy listeners to be bound. Static config used to
+    /// mark ready during build, before any listener existed, so probes
+    /// could pass while the data plane still refused connections.
+    listeners_required: bool,
+    listeners_bound: bool,
 }
 
 impl Default for RuntimeStatusInner {
@@ -86,6 +92,8 @@ impl Default for RuntimeStatusInner {
             awaiting_publish_after_reconnect: false,
             config_stale_after: Duration::from_secs(300),
             fail_readiness_when_stale: true,
+            listeners_required: false,
+            listeners_bound: false,
         }
     }
 }
@@ -117,6 +125,19 @@ impl StatusStore {
         status.fail_readiness_when_stale = fail_readiness_when_stale;
     }
 
+    /// Require proxy listeners to be bound before readiness is reported.
+    /// `GatewayRuntime` enables this before loading the config source; the
+    /// listener poller confirms the bind from `run()`.
+    pub fn expect_listeners(&self) {
+        let mut status = self.lock();
+        status.listeners_required = true;
+        status.listeners_bound = false;
+    }
+
+    pub fn mark_listeners_bound(&self) {
+        self.lock().listeners_bound = true;
+    }
+
     /// Mark the service as ready after successful configuration loading.
     pub fn mark_ready(&self, source: ConfigSource) {
         let mut status = self.lock();
@@ -125,6 +146,11 @@ impl StatusStore {
         status.last_success = Some(Instant::now());
         status.error_kind = None;
         status.last_error = None;
+        if !status.listeners_required {
+            // Embedder/test contexts have no listener lifecycle to wait
+            // for; the gateway process gates readiness separately.
+            status.listeners_bound = true;
+        }
         if source == ConfigSource::Yaml {
             status.connected = true;
         }
@@ -227,6 +253,8 @@ impl StatusStore {
             None
         } else if !status.initialized {
             Some("not_initialized")
+        } else if status.listeners_required && !status.listeners_bound {
+            Some("listeners_not_bound")
         } else if is_stale(&status) {
             Some("config_stale")
         } else if status.awaiting_publish_after_reconnect {
@@ -243,13 +271,19 @@ impl StatusStore {
         let ready = compute_ready(&status);
         let awaiting = status.awaiting_publish_after_reconnect;
         let degraded = status.initialized
-            && (!status.connected || stale || status.error_kind.is_some() || awaiting);
+            && (!status.connected
+                || stale
+                || status.error_kind.is_some()
+                || awaiting
+                || (status.listeners_required && !status.listeners_bound));
         let degraded_reason = if !status.initialized {
             None
         } else if !status.connected {
             Some("etcd disconnected".into())
         } else if stale {
             Some("configuration sync is stale".into())
+        } else if status.listeners_required && !status.listeners_bound {
+            Some("proxy listeners not bound yet".into())
         } else if status.error_kind == Some(ConfigErrorKind::CandidateInvalid) {
             Some("latest configuration candidate is invalid".into())
         } else if awaiting {
@@ -300,21 +334,39 @@ fn compute_ready(status: &RuntimeStatusInner) -> bool {
     if !status.initialized || status.awaiting_publish_after_reconnect {
         return false;
     }
+    if status.listeners_required && !status.listeners_bound {
+        return false;
+    }
     if status.fail_readiness_when_stale && is_stale(status) {
         return false;
     }
     true
 }
 
+/// Floor for the connected-but-stalled check: the sync loop requests watch
+/// progress every 30s (`src/config/etcd/sync.rs`), so a healthy connected
+/// watch refreshes `last_success` at least that often. Three periods of
+/// silence mean the supposedly connected stream is hung, regardless of a
+/// shorter configured `config_stale_after`.
+const MIN_STALLED_PROGRESS_AGE: Duration = Duration::from_secs(90);
+
 fn is_stale(status: &RuntimeStatusInner) -> bool {
     // Static YAML has no continuous sync; only etcd sync can become stale.
     if status.config_source != Some(ConfigSource::Etcd) {
         return false;
     }
-    // A healthy idle watch (connected, possibly no config events) is not stale.
-    // Staleness tracks prolonged disconnection / failed sync, not absence of puts.
     if status.connected {
-        return false;
+        // `connected` alone must not mask a hung stream: once the last
+        // successful progress exchange ages past the floor above, the
+        // config is stale even though the transport claims to be connected.
+        return status.last_success.is_some_and(|t| {
+            t.elapsed() > status.config_stale_after.max(MIN_STALLED_PROGRESS_AGE)
+        });
+    }
+    if let Some(last_success) = status.last_success {
+        if last_success.elapsed() > status.config_stale_after {
+            return true;
+        }
     }
     status
         .disconnected_since
@@ -324,6 +376,17 @@ fn is_stale(status: &RuntimeStatusInner) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listener_gate_holds_readiness_until_bound() {
+        let store = StatusStore::new();
+        store.expect_listeners();
+        store.mark_ready(ConfigSource::Yaml);
+        assert!(!store.is_ready());
+        assert_eq!(store.readiness().1, Some("listeners_not_bound"));
+        store.mark_listeners_bound();
+        assert!(store.is_ready());
+    }
 
     #[test]
     fn test_initial_state_not_ready() {
@@ -379,9 +442,9 @@ mod tests {
         assert!(!store.is_ready());
         store.record_sync_success(11);
         assert!(!store.is_ready());
+        store.configure_policy(300, true);
         store.set_published_revision(11);
         assert!(store.is_ready());
-        store.configure_policy(300, true);
     }
 
     #[test]
@@ -419,13 +482,32 @@ mod tests {
     #[test]
     fn idle_but_connected_etcd_watch_is_not_stale() {
         let store = StatusStore::new();
-        store.configure_policy(0, true);
+        store.configure_policy(300, true);
         store.mark_ready(ConfigSource::Etcd);
         store.mark_etcd_connected(true);
         std::thread::sleep(Duration::from_millis(5));
         assert!(store.is_ready());
         assert!(!store.status_view().degraded);
         store.configure_policy(300, false);
+    }
+
+    #[test]
+    fn connected_watch_with_stalled_progress_is_stale() {
+        // `connected` alone must not mask a hung watch: once the last
+        // successful progress exchange ages past the stalled-progress
+        // floor (90s, three 30s progress periods — above the 60s policy
+        // here), readiness fails even though the transport still claims
+        // to be connected.
+        let store = StatusStore::new();
+        store.configure_policy(60, true);
+        store.mark_ready(ConfigSource::Etcd);
+        store.mark_etcd_connected(true);
+        assert!(store.is_ready());
+        store.lock().last_success = Some(Instant::now() - Duration::from_secs(61));
+        assert!(store.is_ready(), "61s is within the stalled-progress floor");
+        store.lock().last_success = Some(Instant::now() - Duration::from_secs(91));
+        assert!(!store.is_ready());
+        store.configure_policy(300, true);
     }
 
     #[test]
@@ -442,10 +524,11 @@ mod tests {
     #[test]
     fn disconnected_etcd_becomes_stale_after_threshold() {
         let store = StatusStore::new();
-        store.configure_policy(0, true);
+        store.configure_policy(300, true);
         store.mark_ready(ConfigSource::Etcd);
         store.mark_etcd_connected(true);
         assert!(store.is_ready());
+        store.configure_policy(0, true);
         store.mark_etcd_connected(false);
         std::thread::sleep(Duration::from_millis(5));
         assert!(!store.is_ready());

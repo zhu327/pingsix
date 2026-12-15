@@ -5,7 +5,7 @@
 //! differ. The external plugin schemas and names stay separate (see
 //! `gzip`/`brotli`), while the internal behavior lives here once.
 //!
-//! Pingora 0.8's `ResponseCompression` exposes only level and decompression.
+//! Pingora 0.9's `ResponseCompression` exposes only level and decompression.
 //! APISIX behavior fields that cannot be enforced are rejected rather than
 //! accepted as misleading no-ops.
 
@@ -73,7 +73,7 @@ struct RawConfig {
 
 /// Deserialize and validate the shared compression config.
 ///
-/// Known behavior-bearing fields unsupported by Pingora 0.8 are rejected.
+/// Known behavior-bearing fields unsupported by Pingora 0.9 are rejected.
 /// Other unknown fields retain the project's existing forward-compatibility behavior.
 fn parse_config(
     cfg: JsonValue,
@@ -94,7 +94,7 @@ fn parse_config(
     ];
     if let Some(field) = UNSUPPORTED.iter().find(|field| cfg.get(**field).is_some()) {
         return Err(ProxyError::validation_error(format!(
-            "{plugin_label} field '{field}' is not supported by Pingora 0.8 response compression"
+            "{plugin_label} field '{field}' is not supported by Pingora 0.9 response compression"
         )));
     }
 

@@ -37,7 +37,7 @@ const ALGORITHM_UUID_V7: &str = "uuidv7";
 /// KSUID algorithm identifier for request ID generation
 const ALGORITHM_KSUID: &str = "ksuid";
 /// Default character set used for generating range-based request IDs
-const DEFAULT_CHAR_SET: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIGKLMNOPQRSTUVWXYZ0123456789";
+const DEFAULT_CHAR_SET: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 /// Nano ID alphabet: 64 URL-safe characters, indexed by `random_byte & 63`.
 const NANOID_ALPHABET: &str = "-_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 /// Number of characters in a Nano ID request ID.
@@ -69,6 +69,7 @@ pub fn validate_request_id_config(cfg: &JsonValue) -> ProxyResult<()> {
 #[derive(Default, Debug, Serialize, Deserialize, Validate)]
 struct PluginConfig {
     #[serde(default = "PluginConfig::default_header_name")]
+    #[validate(custom(function = "PluginConfig::validate_header_name"))]
     header_name: String,
     #[serde(default = "PluginConfig::default_include_in_response")]
     include_in_response: bool,
@@ -91,6 +92,12 @@ impl PluginConfig {
 
     fn default_algorithm() -> String {
         ALGORITHM_UUID.to_string()
+    }
+
+    fn validate_header_name(header_name: &str) -> Result<(), ValidationError> {
+        http::HeaderName::from_bytes(header_name.as_bytes())
+            .map_err(|_| ValidationError::new("invalid header_name"))?;
+        Ok(())
     }
 
     fn validate_algorithm(algorithm: &str) -> Result<(), ValidationError> {
@@ -163,6 +170,10 @@ impl TryFrom<JsonValue> for PluginConfig {
 
 pub struct PluginRequestID {
     config: PluginConfig,
+    /// `config.header_name` parsed once at construction; the request path
+    /// previously cloned the configured `String` and re-parsed it via
+    /// `AsHeaderName` on every insert.
+    header_name_parsed: http::HeaderName,
     /// Range-ID alphabet collected once at construction (the config is
     /// immutable afterwards); previously re-collected into a fresh
     /// `Vec<char>` on every generated ID.
@@ -179,8 +190,13 @@ impl PluginRequestID {
             .unwrap_or(DEFAULT_CHAR_SET)
             .chars()
             .collect();
+        // Config validation already rejects invalid names; fall back to
+        // the default header defensively instead of panicking.
+        let header_name_parsed = http::HeaderName::from_bytes(config.header_name.as_bytes())
+            .unwrap_or_else(|_| http::HeaderName::from_static("x-request-id"));
         Self {
             config,
+            header_name_parsed,
             range_chars,
         }
     }
@@ -300,7 +316,7 @@ impl ProxyPlugin for PluginRequestID {
                     let request_id = self.get_request_id();
                     session
                         .req_header_mut()
-                        .insert_header(self.config.header_name.clone(), &request_id)
+                        .insert_header(&self.header_name_parsed, &request_id)
                         .map_err(|e| {
                             ProxyError::Internal(format!("Session insert header fail: {e}"))
                         })?;
@@ -322,7 +338,7 @@ impl ProxyPlugin for PluginRequestID {
         if self.config.include_in_response {
             if let Some(request_id) = ctx.request_id() {
                 upstream_response
-                    .insert_header(self.config.header_name.clone(), request_id)
+                    .insert_header(&self.header_name_parsed, request_id)
                     .map_err(|e| {
                         ProxyError::Internal(format!("Upstream response insert header fail: {e}"))
                     })?;

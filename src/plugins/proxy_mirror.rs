@@ -529,8 +529,8 @@ impl ProxyPlugin for PluginProxyMirror {
 
     async fn upstream_request_filter(
         &self,
-        _session: &mut Session,
-        upstream_request: &mut RequestHeader,
+        session: &mut Session,
+        _upstream_request: &mut RequestHeader,
         ctx: &mut ProxyContext,
     ) -> Result<()> {
         if !ctx.get::<bool>(CTX_KEY_MIRROR).copied().unwrap_or(false) {
@@ -547,7 +547,12 @@ impl ProxyPlugin for PluginProxyMirror {
             return Ok(());
         };
 
-        let mirror_req = match self.build_mirror_request(upstream_request) {
+        // Build the mirror from the ORIGINAL downstream request, not the
+        // upstream_request higher-priority plugins have already mutated:
+        // with ai-proxy (priority 2900 > 1010) in the same pipeline, the
+        // upstream request carries the provider's injected API key and
+        // provider path, which must never be replayed to the shadow peer.
+        let mirror_req = match self.build_mirror_request(session.req_header()) {
             Ok(req) => req,
             Err(e) => {
                 log::warn!("proxy-mirror: failed to build mirror request: {e}");
@@ -922,5 +927,98 @@ mod tests {
         let req = RequestHeader::build("GET", b"/api/x?b=2", None).unwrap();
         let mirror = plugin.build_mirror_request(&req).unwrap();
         assert_eq!(mirror.uri.to_string(), "/api/x?b=2");
+    }
+
+    #[tokio::test]
+    async fn mirror_wire_request_excludes_provider_injected_auth_and_path() {
+        use std::time::Duration as StdDuration;
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use crate::utils::testing::{http_get_wire, session_from_request};
+
+        // Capture whatever the mirror task sends to the shadow peer.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let host = format!("http://127.0.0.1:{port}");
+        let plugin = PluginProxyMirror {
+            config: PluginConfig {
+                host: host.clone(),
+                path: None,
+                path_concat_mode: PathConcatMode::Replace,
+                sample_ratio: 1.0,
+            },
+            resolver: Arc::new(MirrorResolver::new(parse_mirror_target(&host).unwrap())),
+            connector: Arc::new(Connector::new(None)),
+            tasks: MirrorTaskTracker::new(),
+        };
+
+        let mut session = session_from_request(&http_get_wire(
+            "/original?x=1",
+            &[
+                ("Authorization", "Bearer client-token"),
+                ("Host", "example.com"),
+            ],
+        ))
+        .await;
+        let mut ctx = ProxyContext::default();
+        plugin.request_filter(&mut session, &mut ctx).await.unwrap();
+
+        // Simulate ai-proxy having rewritten the upstream request with the
+        // provider path and injected provider credentials.
+        let mut upstream_request = RequestHeader::build("GET", b"/v1/provider-path", None).unwrap();
+        upstream_request
+            .insert_header("Authorization", "Bearer provider-secret")
+            .unwrap();
+        upstream_request
+            .insert_header("X-Api-Key", "provider-secret")
+            .unwrap();
+        plugin
+            .upstream_request_filter(&mut session, &mut upstream_request, &mut ctx)
+            .await
+            .unwrap();
+        let mut body: Option<Bytes> = None;
+        plugin
+            .request_body_filter(&mut session, &mut body, true, &mut ctx)
+            .await
+            .unwrap();
+
+        let (mut stream, _) = tokio::time::timeout(StdDuration::from_secs(5), listener.accept())
+            .await
+            .expect("mirror must connect to the shadow peer")
+            .unwrap();
+        let mut captured = Vec::new();
+        let mut buf = [0u8; 1024];
+        let read_result = tokio::time::timeout(StdDuration::from_secs(5), async {
+            loop {
+                let n = stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                captured.extend_from_slice(&buf[..n]);
+                if captured
+                    .windows(4)
+                    .any(|w| w == b"\r\n\r\n" || w == b"0\r\n\r\n")
+                {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(read_result.is_ok(), "mirror request must arrive promptly");
+        let _ = stream.shutdown().await;
+        let wire = String::from_utf8_lossy(&captured);
+        assert!(
+            wire.starts_with("GET /original?x=1 "),
+            "mirror must use the original request line, got: {wire}"
+        );
+        assert!(
+            !wire.contains("provider-secret"),
+            "provider credentials must never reach the mirror peer, got: {wire}"
+        );
+        assert!(
+            !wire.contains("/v1/provider-path"),
+            "provider path must never reach the mirror peer, got: {wire}"
+        );
     }
 }

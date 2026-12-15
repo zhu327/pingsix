@@ -398,7 +398,7 @@ async fn exit_transformer_rewrites_plugin_rejection() {
     let (mut session, written) =
         session_for(b"GET /anything HTTP/1.1\r\nHost: example.com\r\n\r\n").await;
     let mut ctx = ProxyContext {
-        pipeline: pipeline.clone(),
+        pipeline: Some(Arc::new(pipeline.clone())),
         ..ProxyContext::default()
     };
 
@@ -451,7 +451,7 @@ async fn exit_transformer_route_level_overrides_global_level() {
     let (mut session, written) =
         session_for(b"GET /forbidden HTTP/1.1\r\nHost: example.com\r\n\r\n").await;
     let mut ctx = ProxyContext {
-        pipeline: pipeline.clone(),
+        pipeline: Some(Arc::new(pipeline.clone())),
         ..ProxyContext::default()
     };
 
@@ -506,7 +506,7 @@ async fn auth_family_401_uses_default_format_without_transformer() {
 
         let (mut session, written) = session_for(&request).await;
         let mut ctx = ProxyContext {
-            pipeline: pipeline.clone(),
+            pipeline: Some(Arc::new(pipeline.clone())),
             ..ProxyContext::default()
         };
 
@@ -557,7 +557,7 @@ async fn auth_family_401_is_transformed_by_an_exit_transformer_rule() {
 
         let (mut session, written) = session_for(&request).await;
         let mut ctx = ProxyContext {
-            pipeline: pipeline.clone(),
+            pipeline: Some(Arc::new(pipeline.clone())),
             ..ProxyContext::default()
         };
 
@@ -703,7 +703,7 @@ async fn exit_transformer_body_replacement_recomputes_content_length() {
     ]);
     let (mut session, written) = session_for(b"GET /x HTTP/1.1\r\nHost: e.com\r\n\r\n").await;
     let mut ctx = ProxyContext {
-        pipeline: pipeline.clone(),
+        pipeline: Some(Arc::new(pipeline.clone())),
         ..ProxyContext::default()
     };
     assert!(pipeline

@@ -57,10 +57,19 @@ pub struct ResourceKey {
 impl ResourceKey {
     pub fn new(kind: ResourceKind, id: impl Into<String>) -> Result<Self, GraphError> {
         let id = id.into();
-        if id.is_empty() || id.contains('/') {
+        // Leading-dot ids collide with etcd metadata keys (dotted leaf
+        // segments are skipped by snapshot/watch ingestion), so a PUT of
+        // `.foo` would succeed but never publish. Reject them and control
+        // characters up front instead of accepting a silently dead write.
+        if id.is_empty()
+            || id.starts_with('.')
+            || id.contains('/')
+            || id.chars().any(|c| c.is_control())
+        {
             return Err(GraphError::InvalidKey {
                 key: format!("{}/{}", kind.as_str(), id),
-                reason: "resource id must be non-empty and must not contain '/'".into(),
+                reason: "resource id must be non-empty, must not start with '.', and must not contain '/' or control characters"
+                    .into(),
             });
         }
         Ok(Self { kind, id })
@@ -141,7 +150,13 @@ pub struct ResourceView {
 pub enum SecretMode {
     /// Decrypt marked fields and fail closed on ciphertext (runtime ingestion).
     DecryptForRuntime,
-    /// Leave stored bytes untouched (Admin candidate validation).
+    /// Decrypt what can be decrypted; leave undecryptable values in stored
+    /// form. Used for Admin candidate validation so one resource whose
+    /// secret this keyring cannot read (disabled keyring, rotated-out key)
+    /// does not block unrelated mutations, while resources it can read
+    /// still get content validation on their logical plaintext form.
+    DecryptForValidation,
+    /// Leave stored bytes untouched.
     PreserveStored,
 }
 
@@ -393,6 +408,10 @@ mod tests {
     fn resource_key_rejects_empty_and_slashed_ids() {
         assert!(ResourceKey::new(ResourceKind::Route, "").is_err());
         assert!(ResourceKey::new(ResourceKind::Route, "a/b").is_err());
+        // Dotted ids would be swallowed as etcd metadata keys and never
+        // publish; control characters are equally unusable in etcd paths.
+        assert!(ResourceKey::new(ResourceKind::Route, ".foo").is_err());
+        assert!(ResourceKey::new(ResourceKind::Route, "a\u{7}b").is_err());
         assert_eq!(
             ResourceKey::new(ResourceKind::Route, "r1")
                 .unwrap()

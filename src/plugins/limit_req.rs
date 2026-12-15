@@ -13,7 +13,6 @@
 //! policy enums, and the rejection writer live in `plugins::limiting`.
 
 use std::{
-    collections::hash_map::Entry,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -224,32 +223,32 @@ impl ProxyPlugin for PluginLimitReq {
         // response writes happen after the bucket state is updated.
         let (delay, rejected) = {
             let mut buckets = self.buckets.lock(key.as_ref());
-            match buckets.admit(&key, LIMIT_REQ_OVERFLOW, |shard| {
-                // A drained bucket leaves no residue worth keeping. Fixed
-                // work budget; no request can scan the full map.
-                shard.sweep(
-                    |bucket| now.duration_since(bucket.last).as_secs_f64() * rate >= bucket.excess,
-                    SweepMiss::Restore,
-                )
-            }) {
-                Entry::Vacant(slot) => {
-                    // First request for this bucket initializes it and passes.
-                    slot.insert(Bucket {
-                        excess: 0.0,
-                        last: now,
-                    });
-                    (Some(0.0), false)
-                }
-                Entry::Occupied(slot) => match bucket_incoming(
-                    slot.into_mut(),
-                    now,
-                    rate,
-                    self.config.burst,
-                    self.config.nodelay,
-                ) {
+            let (bucket, inserted) = buckets.admit_with(
+                &key,
+                LIMIT_REQ_OVERFLOW,
+                |shard| {
+                    // A drained bucket leaves no residue worth keeping. Fixed
+                    // work budget; no request can scan the full map.
+                    shard.sweep(
+                        |bucket| {
+                            now.duration_since(bucket.last).as_secs_f64() * rate >= bucket.excess
+                        },
+                        SweepMiss::Restore,
+                    )
+                },
+                || Bucket {
+                    excess: 0.0,
+                    last: now,
+                },
+            );
+            if inserted {
+                // First request for this bucket initializes it and passes.
+                (Some(0.0), false)
+            } else {
+                match bucket_incoming(bucket, now, rate, self.config.burst, self.config.nodelay) {
                     Ok(delay) => (Some(delay), false),
                     Err(()) => (None, true),
-                },
+                }
             }
         };
 

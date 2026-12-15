@@ -284,6 +284,36 @@ routes:
 }
 
 #[test]
+fn route_rejects_unsupported_uri_patterns_at_validation() {
+    init_log();
+    let yaml_for = |uri: &str| {
+        format!(
+            r#"
+---
+pingsix:
+  listeners:
+    - address: "[::1]:8080"
+routes:
+  - id: "1"
+    uri: "{uri}"
+    upstream:
+      nodes:
+        "127.0.0.1:1980": 1
+"#
+        )
+    };
+    // Embedded params are not matchit-compatible and must fail here, with
+    // a per-resource error, instead of blocking the whole graph later.
+    assert!(Config::from_yaml(&yaml_for("/images/img{id}.png")).is_err());
+    assert!(Config::from_yaml(&yaml_for("/api/*/detail")).is_err());
+    assert!(Config::from_yaml(&yaml_for("relative/path")).is_err());
+    // Supported forms stay valid: APISIX trailing /*, params, catch-all.
+    assert!(Config::from_yaml(&yaml_for("/api/*")).is_ok());
+    assert!(Config::from_yaml(&yaml_for("/api/{*path}")).is_ok());
+    assert!(Config::from_yaml(&yaml_for("/users/{id}")).is_ok());
+}
+
+#[test]
 fn route_rejects_host_and_hosts_together() {
     init_log();
     let conf_str = r#"

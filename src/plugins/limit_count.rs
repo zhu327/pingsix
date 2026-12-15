@@ -545,10 +545,13 @@ fn sliding_window_for<'a>(
     now: Instant,
 ) -> &'a mut SlidingWindow {
     shard
-        .admit(key, LIMIT_COUNT_OVERFLOW, |shard| {
-            shard.sweep(|window| sliding_stale(window, now), SweepMiss::Restore)
-        })
-        .or_default()
+        .admit_with(
+            key,
+            LIMIT_COUNT_OVERFLOW,
+            |shard| shard.sweep(|window| sliding_stale(window, now), SweepMiss::Restore),
+            SlidingWindow::default,
+        )
+        .0
 }
 
 /// Rate Limit plugin implementation.
@@ -627,7 +630,7 @@ impl ProxyPlugin for PluginRateLimit {
         }
 
         if self.config.show_limit_quota_header {
-            ctx.set(self.quota_key.clone(), quotas);
+            ctx.set(&self.quota_key, quotas);
         }
 
         Ok(FilterVerdict::Continue)
@@ -769,7 +772,7 @@ impl PluginRateLimit {
                     RATE_LIMIT_ALLOWED.inc();
                     if self.config.show_limit_quota_header {
                         ctx.set(
-                            self.quota_key.clone(),
+                            &self.quota_key,
                             vec![RateLimitQuota {
                                 limit: selection.count,
                                 remaining: outcome.remaining,

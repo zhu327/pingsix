@@ -47,6 +47,7 @@ checkfmt:
 clippy:
 	@$(CARGO) clippy \
 		--locked \
+		--workspace \
 		--all-targets \
 		--all-features \
 		-- \
@@ -56,6 +57,7 @@ clippy:
 test:
 	@$(CARGO) test \
 		--locked \
+		--workspace \
 		--all-targets \
 		--all-features \
 		--verbose
@@ -64,6 +66,7 @@ test:
 dtest:
 	@$(CARGO) test \
 		--locked \
+		--workspace \
 		--all-targets \
 		--all-features \
 		--verbose \
@@ -83,6 +86,7 @@ release:
 build:
 	@$(CARGO) build \
 		--locked \
+		--workspace \
 		--all-targets \
 		--all-features \
 		--verbose

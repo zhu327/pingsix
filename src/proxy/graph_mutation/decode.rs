@@ -13,16 +13,21 @@ use super::store::{
 };
 
 /// Decode a stored graph into typed resources. `DecryptForRuntime` fails
-/// closed on undecryptable secret values; `PreserveStored` leaves them.
+/// closed on undecryptable secret values; `DecryptForValidation` decrypts
+/// what it can and leaves the rest stored; `PreserveStored` leaves them.
 pub(crate) fn decode_graph(
     graph: &StoredGraph,
     mode: SecretMode,
     keyring: &KeyringService,
 ) -> ProxyResult<ResourceConfigSet> {
-    let decrypt = mode == SecretMode::DecryptForRuntime;
+    let op = match mode {
+        SecretMode::DecryptForRuntime => Some(SecretOp::Decrypt),
+        SecretMode::DecryptForValidation => Some(SecretOp::DecryptForValidation),
+        SecretMode::PreserveStored => None,
+    };
     let mut set = ResourceConfigSet::default();
     for (key, resource) in &graph.resources {
-        insert_resource(&mut set, key, &resource.value, decrypt, keyring)?;
+        insert_resource(&mut set, key, &resource.value, op, keyring)?;
     }
     Ok(set)
 }
@@ -31,35 +36,33 @@ fn insert_resource(
     set: &mut ResourceConfigSet,
     key: &ResourceKey,
     value: &[u8],
-    decrypt: bool,
+    op: Option<SecretOp>,
     keyring: &KeyringService,
 ) -> ProxyResult<()> {
     match key.kind {
         ResourceKind::Upstream => {
-            let mut resource =
-                resource_from_stored::<Upstream>(value, "upstreams", decrypt, keyring)?;
+            let mut resource = resource_from_stored::<Upstream>(value, "upstreams", op, keyring)?;
             resource.set_id(key.id.clone());
             set.upstreams.insert(key.id.clone(), resource);
         }
         ResourceKind::Service => {
-            let mut resource =
-                resource_from_stored::<Service>(value, "services", decrypt, keyring)?;
+            let mut resource = resource_from_stored::<Service>(value, "services", op, keyring)?;
             resource.set_id(key.id.clone());
             set.services.insert(key.id.clone(), resource);
         }
         ResourceKind::GlobalRule => {
             let mut resource =
-                resource_from_stored::<GlobalRule>(value, "global_rules", decrypt, keyring)?;
+                resource_from_stored::<GlobalRule>(value, "global_rules", op, keyring)?;
             resource.set_id(key.id.clone());
             set.global_rules.insert(key.id.clone(), resource);
         }
         ResourceKind::Route => {
-            let mut resource = resource_from_stored::<Route>(value, "routes", decrypt, keyring)?;
+            let mut resource = resource_from_stored::<Route>(value, "routes", op, keyring)?;
             resource.set_id(key.id.clone());
             set.routes.insert(key.id.clone(), resource);
         }
         ResourceKind::Ssl => {
-            let mut resource = resource_from_stored::<SSL>(value, "ssls", decrypt, keyring)?;
+            let mut resource = resource_from_stored::<SSL>(value, "ssls", op, keyring)?;
             resource.set_id(key.id.clone());
             set.ssls.insert(key.id.clone(), resource);
         }
@@ -70,13 +73,13 @@ fn insert_resource(
 fn resource_from_stored<T: serde::de::DeserializeOwned>(
     value: &[u8],
     resource_type: &str,
-    decrypt: bool,
+    op: Option<SecretOp>,
     keyring: &KeyringService,
 ) -> ProxyResult<T> {
     let mut json = serde_json::from_slice::<serde_json::Value>(value)
         .map_err(|e| ProxyError::serialization_error("Failed to parse resource JSON", e))?;
-    if decrypt {
-        config::transform_resource_secrets(keyring, resource_type, &mut json, SecretOp::Decrypt)?;
+    if let Some(op) = op {
+        config::transform_resource_secrets(keyring, resource_type, &mut json, op)?;
     }
     // Warn about likely typos of known behavior fields (e.g. `retry_timout`)
     // before the unknown field is silently dropped by the typed deserializer.
@@ -124,9 +127,16 @@ pub(crate) fn plan_put_mutation(
             mod_revision: 0,
         },
     );
-    let set = decode_graph(&candidate, SecretMode::PreserveStored, keyring)
+    // Content validation runs on the decrypted logical form where the
+    // keyring can decrypt (lenient mode — undecryptable siblings keep their
+    // stored form instead of blocking this mutation): plugin
+    // validators parse secret material (e.g. a base64 JWT secret), and
+    // running them on ciphertext rejects legitimate encrypted writes and
+    // lets one encrypted resource poison every unrelated mutation. The
+    // CAS commit still stores the original stored bytes untouched; only
+    // structural/reference checks belong everywhere, content checks here.
+    let set = decode_graph(&candidate, SecretMode::DecryptForValidation, keyring)
         .map_err(|e| GraphError::InvalidCandidate { source: e })?;
-    // Stored form: secrets may still be ciphertext at this gate.
     validate_stored_form(&set).map_err(|e| GraphError::InvalidCandidate { source: e })?;
     let expected_target_mod_revision = snapshot.resources.get(key).map(|r| r.mod_revision);
     Ok(GraphCommit {
@@ -151,9 +161,9 @@ pub(crate) fn plan_delete_mutation(
         .ok_or_else(|| GraphError::NotFound { key: key.clone() })?;
     let mut candidate = snapshot.clone();
     candidate.resources.remove(key);
-    let set = decode_graph(&candidate, SecretMode::PreserveStored, keyring)
+    // Same decrypted-form content gate as PUT (see `plan_put_mutation`).
+    let set = decode_graph(&candidate, SecretMode::DecryptForValidation, keyring)
         .map_err(|e| GraphError::ReferentialConflict { source: e })?;
-    // Stored form: secrets may still be ciphertext at this gate.
     validate_stored_form(&set).map_err(|e| GraphError::ReferentialConflict { source: e })?;
     Ok(GraphCommit {
         mutation: StoredMutation::Delete { key: key.clone() },

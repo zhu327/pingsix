@@ -52,13 +52,15 @@ jobs:
       run: cargo +1.98.0 fmt --all -- --check
 
     - name: Build
-      run: cargo +1.98.0 build --locked --all-targets --all-features --verbose
+      run: cargo +1.98.0 build --locked --workspace --all-targets --all-features --verbose
 
     - name: Run Clippy
-      run: cargo +1.98.0 clippy --locked --all-targets --all-features -- -D warnings
+      run: cargo +1.98.0 clippy --locked --workspace --all-targets --all-features -- -D warnings
 
     - name: Run tests
-      run: cargo +1.98.0 test --locked --all-targets --all-features --verbose
+      env:
+        PINGSIX_REQUIRE_DOCKER: "1"
+      run: cargo +1.98.0 test --locked --workspace --all-targets --all-features --verbose
 
   audit:
     runs-on: ubuntu-latest

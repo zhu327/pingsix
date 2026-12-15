@@ -46,7 +46,15 @@ pub trait RouteContext: Send + Sync {
 
     /// Select an upstream peer for the route, compiling the selection artifact
     /// (peer plus owning selector) used by all downstream callbacks.
-    fn select_upstream(&self, session: &mut Session) -> ProxyResult<UpstreamSelection>;
+    /// `excluded` carries backends that already failed this request (retries);
+    /// selectors should avoid re-picking them, notably for hash load balancing
+    /// where re-selection with the same key would deterministically return
+    /// the same node.
+    fn select_upstream(
+        &self,
+        session: &mut Session,
+        excluded: &[std::net::SocketAddr],
+    ) -> ProxyResult<UpstreamSelection>;
 
     /// Fingerprint of the compiled route's cache namespace inputs (route/service
     /// identity and response-affecting plugin configuration). Combined with the
@@ -134,9 +142,16 @@ pub struct ProxyContext {
     pub selected: Option<SelectedUpstream>,
     /// Number of retry attempts so far.
     pub tries: usize,
+    /// Backends that already failed this request, recorded when a retry is
+    /// granted. Selection excludes them so hash-based balancing does not
+    /// deterministically re-pick the failed node on every retry.
+    pub failed_backends: Vec<std::net::SocketAddr>,
     /// Compiled global-rule + route/service plugin layers for this request.
-    /// Owns phase traversal and short-circuit rules; set in `early_request_filter`.
-    pub pipeline: CompiledPluginPipeline,
+    /// Owns phase traversal and short-circuit rules; set in
+    /// `early_request_filter` from the snapshot's per-route precompiled
+    /// pipeline. `None` until then (directly constructed contexts), which
+    /// reads as the shared empty pipeline — no refcount churn on default.
+    pub pipeline: Option<Arc<CompiledPluginPipeline>>,
     /// Request start timestamp for performance metrics and timeouts.
     pub request_start: Instant,
     /// Bytes of the downstream request body streamed through the request-body
@@ -167,6 +182,16 @@ pub struct ProxyContext {
     /// contexts (tests, embedders) keep the legacy always-digest behavior;
     /// the service path always overwrites it with the precise value.
     pub needs_credential_digest: bool,
+    /// The cache plugin's settings for this request (`Arc<CacheSettings>`
+    /// from `plugins::cache`, stored type-erased so `core` stays free of
+    /// plugin imports). Read by every cache callback (4–6 times per cached
+    /// request), so a direct field avoids repeated `vars` hash probes and
+    /// downcasts. `None` means no cache plugin enabled caching.
+    pub cache_settings: Option<Box<dyn Any + Send + Sync>>,
+    /// Whether the cache plugin's `no_cache` templates matched this request
+    /// (suppresses storing the response). Only meaningful when
+    /// [`Self::cache_settings`] is present.
+    pub cache_no_cache: bool,
     /// Custom variables available to plugins (type-erased, thread-safe).
     /// Lazily allocated because many requests never store plugin variables.
     pub vars: Option<HashMap<String, Box<dyn Any + Send + Sync>>>,
@@ -180,7 +205,8 @@ impl Default for ProxyContext {
             upstream_override: None,
             selected: None,
             tries: 0,
-            pipeline: CompiledPluginPipeline::default(),
+            failed_backends: Vec::new(),
+            pipeline: None,
             request_start: Instant::now(),
             request_body_bytes: 0,
             request_id: None,
@@ -189,12 +215,22 @@ impl Default for ProxyContext {
             original_credential_digest: None,
             noted_credential_digest: None,
             needs_credential_digest: true,
+            cache_settings: None,
+            cache_no_cache: false,
             vars: None,
         }
     }
 }
 
 impl ProxyContext {
+    /// Record a backend that failed this request so retry selection can
+    /// exclude it. Deduplicated; retry counts are small.
+    pub fn note_failed_backend(&mut self, addr: std::net::SocketAddr) {
+        if !self.failed_backends.contains(&addr) {
+            self.failed_backends.push(addr);
+        }
+    }
+
     /// Mark that the request carried credentials (regardless of auth success).
     pub fn mark_request_has_credentials(&mut self) {
         self.request_has_credentials = true;
@@ -221,11 +257,37 @@ impl ProxyContext {
         self.noted_credential_digest = Some(hex::encode(hasher.finalize()));
     }
 
+    /// The compiled plugin pipeline for this request, or the shared empty
+    /// pipeline when `early_request_filter` has not installed one.
+    pub fn compiled_pipeline(&self) -> &CompiledPluginPipeline {
+        match self.pipeline.as_deref() {
+            Some(pipeline) => pipeline,
+            None => &DEFAULT_PLUGIN_PIPELINE,
+        }
+    }
+
+    /// An owned handle to the compiled pipeline (one `Arc` clone), for
+    /// call sites that must hold it across a `&mut self` borrow of the
+    /// context. Falls back to the shared empty pipeline when unset.
+    pub fn pipeline_arc(&self) -> Arc<CompiledPluginPipeline> {
+        self.pipeline
+            .clone()
+            .unwrap_or_else(CompiledPluginPipeline::empty)
+    }
+
     /// Store a typed value into the context for inter-plugin communication.
-    pub fn set<T: Any + Send + Sync>(&mut self, key: impl Into<String>, value: T) {
-        self.vars
-            .get_or_insert_with(HashMap::new)
-            .insert(key.into(), Box::new(value));
+    ///
+    /// Takes the key by borrow: when the slot already exists the value is
+    /// replaced in place without allocating a key `String` (the steady
+    /// state for per-chunk writers); the key is owned only on first insert.
+    pub fn set<T: Any + Send + Sync>(&mut self, key: &str, value: T) {
+        let vars = self.vars.get_or_insert_with(HashMap::new);
+        match vars.get_mut(key) {
+            Some(slot) => *slot = Box::new(value),
+            None => {
+                vars.insert(key.to_string(), Box::new(value));
+            }
+        }
     }
 
     /// Get a typed reference from the context with type safety.
@@ -245,6 +307,24 @@ impl ProxyContext {
             .as_mut()
             .and_then(|vars| vars.get_mut(key))
             .and_then(|v| v.downcast_mut::<T>())
+    }
+
+    /// Borrow the slot under `key`, inserting `init()` on first use.
+    ///
+    /// The hit path is a single hash probe with no allocation — the shape
+    /// per-chunk body buffers/counters need. Replaces the
+    /// `entry(key.to_string())` idiom, which allocated a key string on
+    /// every chunk even when the entry already existed.
+    pub fn get_or_insert_with<T: Any + Send + Sync>(
+        &mut self,
+        key: &str,
+        init: impl FnOnce() -> T,
+    ) -> &mut T {
+        if self.get::<T>(key).is_some() {
+            return self.get_mut(key).expect("vars entry checked above");
+        }
+        self.set(key, init());
+        self.get_mut(key).expect("vars entry inserted above")
     }
 
     /// Mark that a plugin has replaced the request body the client sent with
@@ -275,8 +355,10 @@ impl ProxyContext {
     }
 
     /// Get the elapsed time since request start as f64 milliseconds (for metrics).
+    /// Uses the sub-millisecond `Duration` precision instead of truncating
+    /// through integer milliseconds.
     pub fn elapsed_ms_f64(&self) -> f64 {
-        self.elapsed_ms() as f64
+        self.request_start.elapsed().as_secs_f64() * 1_000.0
     }
 
     /// Get the request ID if set.
@@ -987,6 +1069,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn default_context_has_no_pipeline_installed_and_reads_as_empty() {
+        // The default context must not clone the shared empty pipeline
+        // (it is always overwritten in `early_request_filter`); the
+        // accessor falls back to the shared empty pipeline instead.
+        let ctx = ProxyContext::default();
+        assert!(ctx.pipeline.is_none());
+        assert_eq!(
+            ctx.compiled_pipeline().active_phases(),
+            PluginPhases::empty()
+        );
+        assert!(ctx.cache_settings.is_none());
+        assert!(!ctx.cache_no_cache);
+    }
+
+    #[test]
+    fn set_replaces_existing_slot_without_key_allocation_path() {
+        let mut ctx = ProxyContext::default();
+        ctx.set("counter", 1u64);
+        ctx.set("counter", 2u64);
+        assert_eq!(ctx.get::<u64>("counter"), Some(&2));
+        let slot = ctx.get_or_insert_with("counter", || 99u64);
+        assert_eq!(*slot, 2);
+        *slot = 3;
+        assert_eq!(ctx.get::<u64>("counter"), Some(&3));
+        let inserted = ctx.get_or_insert_with("fresh", || 7u64);
+        assert_eq!(*inserted, 7);
+    }
+
     struct LoggingOnlyPlugin;
 
     #[async_trait]
@@ -1234,7 +1345,7 @@ mod tests {
         )
         .await;
         let mut ctx = ProxyContext {
-            pipeline: pipeline.clone(),
+            pipeline: Some(Arc::new(pipeline.clone())),
             ..ProxyContext::default()
         };
 

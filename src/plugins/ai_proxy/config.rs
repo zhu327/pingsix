@@ -254,6 +254,9 @@ fn transform_ai_proxy_secrets(
                 *plaintext = match op {
                     SecretOp::Encrypt => keyring.encrypt(plaintext)?,
                     SecretOp::Decrypt => keyring.decrypt(plaintext)?,
+                    SecretOp::DecryptForValidation => keyring
+                        .decrypt(plaintext)
+                        .unwrap_or_else(|_| plaintext.clone()),
                     SecretOp::Redact => crate::utils::encryption::REDACTED.to_string(),
                 };
             }

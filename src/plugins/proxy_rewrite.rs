@@ -315,9 +315,23 @@ struct CompiledHeaders {
     remove: Vec<http::HeaderName>,
 }
 
+/// Header names owned by the HTTP framing layer. By the time
+/// `upstream_request_filter` runs, the request is already framed for
+/// negotiation with the upstream; letting configuration set or remove
+/// these creates a desync/smuggling surface and disagrees with the
+/// response-side plugins, which reject the same names.
+fn is_framing_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("content-length") || name.eq_ignore_ascii_case("transfer-encoding")
+}
+
 impl CompiledHeaders {
     fn compile(headers: &Headers) -> ProxyResult<Self> {
         let parse_name = |name: &str| -> ProxyResult<http::HeaderName> {
+            if is_framing_header(name) {
+                return Err(ProxyError::validation_error(format!(
+                    "proxy-rewrite must not modify framing header '{name}'"
+                )));
+            }
             http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
                 ProxyError::validation_error(format!("proxy-rewrite: invalid header name '{name}'"))
             })
@@ -403,14 +417,20 @@ impl ProxyPlugin for PluginProxyRewrite {
     }
     async fn upstream_request_filter(
         &self,
-        session: &mut Session,
+        _session: &mut Session,
         upstream_request: &mut RequestHeader,
         _ctx: &mut ProxyContext,
     ) -> Result<()> {
-        if let Some(path_and_query) = session.req_header().uri.path_and_query() {
-            if let Some(uri) = self.construct_path_and_query(Some(path_and_query)) {
-                upstream_request.set_uri(uri);
-            }
+        // Rewrite from the upstream request being modified, not the
+        // downstream one: higher-priority plugins (ai-proxy, priority 2900)
+        // may already have rewritten the path, and regressing to the
+        // client path would send the request to the wrong provider path.
+        let new_uri = upstream_request
+            .uri
+            .path_and_query()
+            .and_then(|pq| self.construct_path_and_query(Some(pq)));
+        if let Some(uri) = new_uri {
+            upstream_request.set_uri(uri);
         }
 
         if let Some(method) = &self.compiled_method {
@@ -814,5 +834,56 @@ mod tests {
         assert!(err.to_string().contains("X Bad"), "{err}");
         // Valid entries still build.
         assert!(create(serde_json::json!({ "X-Good": "ok" })).is_ok());
+    }
+
+    #[test]
+    fn framing_headers_are_rejected_in_all_shapes() {
+        let create = |headers: serde_json::Value| {
+            create_proxy_rewrite_plugin(
+                serde_json::json!({ "uri": "/new", "headers": headers }),
+                &crate::config::EffectiveDefaults::default(),
+            )
+            .map(|_| ())
+        };
+        for headers in [
+            serde_json::json!({ "Content-Length": "0" }),
+            serde_json::json!({ "set": {"Transfer-Encoding": "chunked"} }),
+            serde_json::json!({ "add": {"content-length": "5"} }),
+            serde_json::json!({ "remove": ["Transfer-Encoding"] }),
+        ] {
+            let err = create(headers).unwrap_err();
+            assert!(
+                err.to_string().contains("framing header"),
+                "framing header must be rejected, got: {err}"
+            );
+        }
+        // The Admin-side validate capability rejects them too.
+        assert!(validate_proxy_rewrite_config(
+            &serde_json::json!({ "headers": {"Content-Length": "0"} })
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn upstream_filter_rewrites_current_upstream_uri_not_client_uri() {
+        use crate::utils::testing::{http_get_wire, session_from_request};
+
+        let plugin = create_proxy_rewrite_plugin(
+            serde_json::json!({ "regex_uri": ["^/provider", "/rewritten"] }),
+            &crate::config::EffectiveDefaults::default(),
+        )
+        .unwrap();
+        let mut session =
+            session_from_request(&http_get_wire("/client-original?from=client", &[])).await;
+        // Simulate a higher-priority plugin (ai-proxy) already rewriting
+        // the upstream path and query before proxy-rewrite runs.
+        let mut upstream =
+            RequestHeader::build("GET", b"/provider?sig=abc", None).expect("request builds");
+        let mut ctx = ProxyContext::default();
+        plugin
+            .upstream_request_filter(&mut session, &mut upstream, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(upstream.uri.to_string(), "/rewritten?sig=abc");
     }
 }

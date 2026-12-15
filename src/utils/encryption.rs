@@ -37,8 +37,19 @@ pub enum SecretOp {
     Encrypt,
     /// Decrypt envelope leaves back to plaintext.
     Decrypt,
+    /// Decrypt what can be decrypted and leave undecryptable leaves in their
+    /// stored form. Validation-only: the runtime path stays fail-closed.
+    DecryptForValidation,
     /// Replace secret leaves with a fixed mask (never touches the keyring).
     Redact,
+}
+
+impl SecretOp {
+    /// Lenient validation decrypt: per-leaf failures keep the stored value
+    /// instead of aborting the whole transform.
+    fn is_lenient_decrypt(self) -> bool {
+        self == SecretOp::DecryptForValidation
+    }
 }
 
 /// Mask written over secret values by [`SecretOp::Redact`].
@@ -162,6 +173,16 @@ impl Keyring {
     /// Encrypt with the first (newest) keyring entry.
     pub fn encrypt(&self, plaintext: &str) -> ProxyResult<String> {
         if is_ciphertext(plaintext) {
+            // Only pass through values that decrypt under this keyring.
+            // Blindly trusting the prefix let a forged `$pingsix-enc:...`
+            // string be stored verbatim and fail (or smuggle foreign
+            // ciphertext) at load time instead of failing the write.
+            self.decrypt(plaintext).map_err(|_| {
+                ProxyError::validation_error(
+                    "Value carries the encryption envelope prefix but is not \
+                     decryptable ciphertext under this keyring",
+                )
+            })?;
             return Ok(plaintext.to_string());
         }
         let key = Key::<Aes256Gcm>::from_slice(&self.keys[0]);
@@ -251,20 +272,52 @@ pub fn transform_leaf_field(
     op: SecretOp,
     keyring: &KeyringService,
 ) -> ProxyResult<()> {
+    // Fail closed: a present `#[encrypt]` leaf that is not a string or a
+    // string array would otherwise be stored in plaintext while every
+    // layer believes it is encrypted. Absent/null (optional fields) stay
+    // a no-op.
     match obj.get_mut(field) {
+        None | Some(JsonValue::Null) => Ok(()),
         Some(JsonValue::String(value)) => {
             *value = apply_secret_op(value, op, keyring)?;
+            Ok(())
         }
         Some(JsonValue::Array(items)) => {
             for item in items {
-                if let JsonValue::String(value) = item {
-                    *value = apply_secret_op(value, op, keyring)?;
+                match item {
+                    JsonValue::String(value) => {
+                        *value = apply_secret_op(value, op, keyring)?;
+                    }
+                    other => {
+                        if op.is_lenient_decrypt() {
+                            continue;
+                        }
+                        return Err(ProxyError::Configuration(format!(
+                            "#[encrypt] field '{field}' array items must be strings, got {} - refusing to leave a secret unencrypted",
+                            json_kind(other)
+                        )));
+                    }
                 }
             }
+            Ok(())
         }
-        _ => {}
+        Some(_other) if op.is_lenient_decrypt() => Ok(()),
+        Some(other) => Err(ProxyError::Configuration(format!(
+            "#[encrypt] field '{field}' must be a string or array of strings, got {} - refusing to leave a secret unencrypted",
+            json_kind(other)
+        ))),
     }
-    Ok(())
+}
+
+fn json_kind(value: &JsonValue) -> &'static str {
+    match value {
+        JsonValue::Null => "null",
+        JsonValue::Bool(_) => "boolean",
+        JsonValue::Number(_) => "number",
+        JsonValue::String(_) => "string",
+        JsonValue::Array(_) => "array",
+        JsonValue::Object(_) => "object",
+    }
 }
 
 /// Map a single string leaf through the requested secret operation.
@@ -272,6 +325,9 @@ fn apply_secret_op(value: &str, op: SecretOp, keyring: &KeyringService) -> Proxy
     match op {
         SecretOp::Encrypt => keyring.encrypt(value),
         SecretOp::Decrypt => keyring.decrypt(value),
+        SecretOp::DecryptForValidation => {
+            Ok(keyring.decrypt(value).unwrap_or_else(|_| value.to_string()))
+        }
         SecretOp::Redact => Ok(REDACTED.to_string()),
     }
 }
@@ -321,6 +377,54 @@ mod tests {
         let kr = Keyring::from_secrets(&["k".into()]).unwrap();
         let ct = kr.encrypt("once").unwrap();
         assert_eq!(kr.encrypt(&ct).unwrap(), ct);
+    }
+
+    #[test]
+    fn encrypt_rejects_forged_ciphertext_prefix() {
+        let kr = Keyring::from_secrets(&["k".into()]).unwrap();
+        // Fake envelope: must fail the write instead of being stored as-is.
+        assert!(kr.encrypt("$pingsix-enc:v1$not-real-ciphertext").is_err());
+        assert!(kr.encrypt("$pingsix-enc:garbage").is_err());
+        // Ciphertext from a different keyring is equally not pass-through.
+        let other = Keyring::from_secrets(&["other".into()]).unwrap();
+        let foreign = other.encrypt("secret").unwrap();
+        assert!(kr.encrypt(&foreign).is_err());
+        // Genuine ciphertext under this keyring still passes through.
+        let own = kr.encrypt("secret").unwrap();
+        assert_eq!(kr.encrypt(&own).unwrap(), own);
+    }
+
+    #[test]
+    fn transform_leaf_field_fails_closed_on_non_string_shapes() {
+        let kr = KeyringService::disabled();
+        let mut object_leaf = serde_json::json!({ "secret": { "nested": "value" } });
+        let err = transform_leaf_field(
+            object_leaf.as_object_mut().unwrap(),
+            "secret",
+            SecretOp::Encrypt,
+            &kr,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("must be a string"), "{err}");
+
+        let mut mixed_array = serde_json::json!({ "secret": ["ok", 42] });
+        assert!(transform_leaf_field(
+            mixed_array.as_object_mut().unwrap(),
+            "secret",
+            SecretOp::Encrypt,
+            &kr,
+        )
+        .is_err());
+
+        // Absent and null (optional fields) stay no-ops.
+        let mut empty = serde_json::json!({ "secret": null });
+        assert!(transform_leaf_field(
+            empty.as_object_mut().unwrap(),
+            "secret",
+            SecretOp::Encrypt,
+            &kr,
+        )
+        .is_ok());
     }
 
     #[test]

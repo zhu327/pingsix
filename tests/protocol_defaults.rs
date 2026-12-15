@@ -58,6 +58,10 @@ fn spawn_static(
         wait_until_ready(status_port, Duration::from_secs(15)),
         "static config should become ready"
     );
+    assert!(
+        wait_for_tcp(&format!("127.0.0.1:{listen_port}"), Duration::from_secs(15)),
+        "proxy listener should accept connections once ready"
+    );
     (config_path, child)
 }
 

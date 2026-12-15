@@ -1,0 +1,5 @@
+error: #[encrypt] leaf fields must be String, Option<String>, Vec<String>, or Option<Vec<String>>; use #[encrypt(nested)] for struct fields
+ --> tests/ui/fail_leaf_wrong_type.rs:8:18
+  |
+8 |     credentials: std::collections::HashMap<String, String>,
+  |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

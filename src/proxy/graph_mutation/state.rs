@@ -279,6 +279,9 @@ impl ConfigurationGraph {
                                 graph.reject_publication(*failed_generation, summary.clone());
                             }
                             graph.inner.status.record_preparation_error(summary);
+                            // Nothing is pending any more: the worker now
+                            // waits for a superseding submission.
+                            PENDING_REVISION.set(0);
                             log::error!(
                                 "Control-plane candidate rejected permanently; waiting for a new revision: {error}"
                             );
@@ -434,7 +437,7 @@ impl ConfigurationGraph {
                     &defaults,
                     &resolver,
                 )?;
-                RuntimeSnapshot::compile(candidate, revision)
+                RuntimeSnapshot::compile_reusing(candidate, revision, &previous)
             }) => match result {
                 Ok(Ok(compiled)) => compiled,
                 Ok(Err(error)) => return PrepareOutcome::Permanent(error),
