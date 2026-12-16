@@ -100,6 +100,16 @@ pub struct MatchedRoute {
 /// Type alias for route match result: (params, matched route)
 pub type RouteMatchResult = Option<(Vec<(String, String)>, Arc<MatchedRoute>)>;
 
+/// One route installed under a canonicalized URI pattern. The route's actual
+/// parameter names are kept per candidate so patterns that differ only in
+/// parameter names can share one matchit group while each matched route still
+/// reports its configured names.
+#[derive(Clone)]
+struct RouteCandidate {
+    matched: Arc<MatchedRoute>,
+    param_names: Arc<[String]>,
+}
+
 /// Proxy route with all service and upstream dependencies bound at build time.
 pub struct ProxyRoute {
     pub inner: config::Route,
@@ -421,24 +431,102 @@ pub(crate) fn apply_route_timeout(route_timeout: Option<&config::Timeout>, p: &m
     }
 }
 
-/// Normalize APISIX trailing `/*` to matchit's `{*path_splat}` catch-all so
-/// grouping and router insertion share one canonical pattern key.
-fn normalize_uri_pattern(uri: &str) -> Cow<'_, str> {
-    match uri.strip_suffix("/*") {
-        Some(prefix) => Cow::Owned(format!("{prefix}/{{*path_splat}}")),
-        None => Cow::Borrowed(uri),
+/// Canonical matchit pattern plus the route's configured parameter names in
+/// match order.
+struct NormalizedUriPattern {
+    pattern: String,
+    param_names: Vec<String>,
+}
+
+/// Canonical catch-all parameter name used in every matchit pattern. matchit
+/// does not normalize catch-all parameter names (unlike regular `{name}`
+/// params), so `/api/*` and `/api/{*rest}` would otherwise be rejected as
+/// conflicting inserts. Sharing one internal name lets them coexist as one
+/// pattern group; [`RouteCandidate::param_names`] restores the configured name
+/// (including the implicit `path_splat` for APISIX trailing `/*`) on match.
+const CANONICAL_CATCHALL_NAME: &str = "pingsix_splat";
+
+/// Canonicalize parameter names while preserving the URI shape. Regular
+/// parameters get positional canonical names and the APISIX trailing `/*`
+/// form maps to the same canonical catch-all as `{*name}`, so routes that
+/// differ only by parameter names share one matchit route with per-method
+/// dispatch. Literal segments are preserved verbatim.
+fn normalize_uri_pattern(uri: &str) -> NormalizedUriPattern {
+    let body = uri.strip_prefix('/').unwrap_or(uri);
+    let mut pattern = String::with_capacity(uri.len());
+    let mut param_names = Vec::new();
+    pattern.push('/');
+
+    for (index, segment) in body.split('/').enumerate() {
+        if index > 0 {
+            pattern.push('/');
+        }
+        if segment.is_empty() {
+            continue;
+        }
+        if element_is_catchall(segment) {
+            let name = if segment == "*" {
+                "path_splat"
+            } else {
+                segment
+                    .strip_prefix("{*")
+                    .and_then(|rest| rest.strip_suffix('}'))
+                    .unwrap_or("path_splat")
+            };
+            param_names.push(name.to_string());
+            pattern.push_str("{*");
+            pattern.push_str(CANONICAL_CATCHALL_NAME);
+            pattern.push('}');
+        } else if let Some(name) = segment
+            .strip_prefix('{')
+            .and_then(|rest| rest.strip_suffix('}'))
+            .filter(|name| !name.is_empty() && !name.starts_with('*'))
+        {
+            let canonical_index = param_names.len();
+            param_names.push(name.to_string());
+            pattern.push_str("{pingsix_p");
+            pattern.push_str(&canonical_index.to_string());
+            pattern.push('}');
+        } else {
+            pattern.push_str(segment);
+        }
     }
+
+    NormalizedUriPattern {
+        pattern,
+        param_names,
+    }
+}
+
+fn element_is_catchall(segment: &str) -> bool {
+    segment == "*" || (segment.starts_with("{*") && segment.ends_with('}'))
+}
+
+/// Map matchit's canonical parameter keys back to the matched route's actual
+/// configured parameter names by position.
+fn resolve_route_params(
+    params: &matchit::Params<'_, '_>,
+    param_names: &[String],
+) -> Vec<(String, String)> {
+    params
+        .iter()
+        .enumerate()
+        .map(|(index, (key, value))| {
+            let name = param_names.get(index).map_or(key, String::as_str);
+            (name.to_string(), value.to_string())
+        })
+        .collect()
 }
 
 #[derive(Default)]
 pub struct MatchEntry {
     /// Router for non-host URI matching
-    non_host_uri: MatchRouter<Vec<Arc<MatchedRoute>>>,
+    non_host_uri: MatchRouter<Vec<RouteCandidate>>,
     /// Exact (lowercased) host -> URI router
-    exact_hosts: std::collections::HashMap<String, MatchRouter<Vec<Arc<MatchedRoute>>>>,
+    exact_hosts: std::collections::HashMap<String, MatchRouter<Vec<RouteCandidate>>>,
     /// Wildcard suffix (e.g. `".example.com"` for `"*.example.com"`) -> URI router,
     /// sorted longest-suffix-first so the most specific wildcard wins.
-    wildcard_hosts: Vec<(String, MatchRouter<Vec<Arc<MatchedRoute>>>)>,
+    wildcard_hosts: Vec<(String, MatchRouter<Vec<RouteCandidate>>)>,
     /// Whether global rules enable CORS, making every method-compatible route
     /// a preflight fallback candidate. Compiled at build time.
     global_cors: bool,
@@ -461,15 +549,15 @@ impl MatchEntry {
                 .then_with(|| a.inner.id.cmp(&b.inner.id))
         });
 
-        let mut non_host_groups: std::collections::HashMap<String, Vec<Arc<MatchedRoute>>> =
+        let mut non_host_groups: std::collections::HashMap<String, Vec<RouteCandidate>> =
             std::collections::HashMap::new();
         let mut exact_host_groups: std::collections::HashMap<
             String,
-            std::collections::HashMap<String, Vec<Arc<MatchedRoute>>>,
+            std::collections::HashMap<String, Vec<RouteCandidate>>,
         > = std::collections::HashMap::new();
         let mut wildcard_host_groups: std::collections::HashMap<
             String,
-            std::collections::HashMap<String, Vec<Arc<MatchedRoute>>>,
+            std::collections::HashMap<String, Vec<RouteCandidate>>,
         > = std::collections::HashMap::new();
 
         // Group by exact host/URI pattern string before inserting into matchit.
@@ -487,15 +575,25 @@ impl MatchEntry {
                 route: route.clone(),
             });
             let route_hosts = route.get_hosts();
-            let uris = route.inner.get_uris();
+            let normalized_uris: Vec<(String, Arc<[String]>)> = route
+                .inner
+                .get_uris()
+                .into_iter()
+                .map(|uri| {
+                    let normalized = normalize_uri_pattern(uri);
+                    (normalized.pattern, Arc::from(normalized.param_names))
+                })
+                .collect();
 
             if route_hosts.is_empty() {
-                for uri in uris {
-                    let pattern = normalize_uri_pattern(uri).into_owned();
+                for (pattern, param_names) in &normalized_uris {
                     non_host_groups
-                        .entry(pattern)
+                        .entry(pattern.clone())
                         .or_default()
-                        .push(matched.clone());
+                        .push(RouteCandidate {
+                            matched: matched.clone(),
+                            param_names: param_names.clone(),
+                        });
                 }
             } else {
                 for host in route_hosts {
@@ -505,9 +603,14 @@ impl MatchEntry {
                     } else {
                         exact_host_groups.entry(normalized).or_default()
                     };
-                    for uri in &uris {
-                        let pattern = normalize_uri_pattern(uri).into_owned();
-                        target.entry(pattern).or_default().push(matched.clone());
+                    for (pattern, param_names) in &normalized_uris {
+                        target
+                            .entry(pattern.clone())
+                            .or_default()
+                            .push(RouteCandidate {
+                                matched: matched.clone(),
+                                param_names: param_names.clone(),
+                            });
                     }
                 }
             }
@@ -535,8 +638,8 @@ impl MatchEntry {
     }
 
     fn compile_uri_router(
-        groups: std::collections::HashMap<String, Vec<Arc<MatchedRoute>>>,
-    ) -> ProxyResult<MatchRouter<Vec<Arc<MatchedRoute>>>> {
+        groups: std::collections::HashMap<String, Vec<RouteCandidate>>,
+    ) -> ProxyResult<MatchRouter<Vec<RouteCandidate>>> {
         // Insert in deterministic pattern order so conflict errors are reproducible.
         let mut entries: Vec<_> = groups.into_iter().collect();
         entries.sort_by(|(a, _), (b, _)| a.cmp(b));
@@ -545,7 +648,7 @@ impl MatchEntry {
         for (pattern, routes) in entries {
             let first_id = routes
                 .first()
-                .map(|r| r.route.inner.id.clone())
+                .map(|r| r.matched.route.inner.id.clone())
                 .unwrap_or_else(|| "<unknown>".to_string());
             router.insert(pattern, routes).map_err(|e| {
                 ProxyError::Configuration(format!(
@@ -668,46 +771,34 @@ impl MatchEntry {
     }
 
     fn match_preflight_uri(
-        match_router: &MatchRouter<Vec<Arc<MatchedRoute>>>,
+        match_router: &MatchRouter<Vec<RouteCandidate>>,
         uri: &str,
         method: &str,
         global_cors: bool,
     ) -> RouteMatchResult {
         let matched = match_router.at(uri).ok()?;
-        let route = matched.value.iter().find(|matched| {
-            (global_cors || matched.route.serves_preflight) && matched.route.allows_method(method)
+        let candidate = matched.value.iter().find(|candidate| {
+            (global_cors || candidate.matched.route.serves_preflight)
+                && candidate.matched.route.allows_method(method)
         })?;
-        let params = if matched.params.is_empty() {
-            Vec::new()
-        } else {
-            matched
-                .params
-                .iter()
-                .map(|(key, value)| (key.to_string(), value.to_string()))
-                .collect()
-        };
-        Some((params, route.clone()))
+        let params = resolve_route_params(&matched.params, &candidate.param_names);
+        Some((params, candidate.matched.clone()))
     }
 
     /// Matches a URI to a route.
     fn match_uri_method(
-        match_router: &MatchRouter<Vec<Arc<MatchedRoute>>>,
+        match_router: &MatchRouter<Vec<RouteCandidate>>,
         uri: &str,
         method: &str,
     ) -> RouteMatchResult {
         if let Ok(v) = match_router.at(uri) {
-            let route = v
+            let candidate = v
                 .value
                 .iter()
-                .find(|matched| matched.route.allows_method(method))?;
+                .find(|candidate| candidate.matched.route.allows_method(method))?;
 
-            let params = (!v.params.is_empty()).then(|| {
-                v.params
-                    .iter()
-                    .map(|(key, value)| (key.to_string(), value.to_string()))
-                    .collect()
-            });
-            return Some((params.unwrap_or_default(), route.clone()));
+            let params = resolve_route_params(&v.params, &candidate.param_names);
+            return Some((params, candidate.matched.clone()));
         }
         None
     }
@@ -1062,17 +1153,87 @@ mod tests {
         );
         routes.insert(
             "post-splat".to_string(),
-            make("post-splat", "/api/{*path_splat}", http::Method::POST),
+            make("post-splat", "/api/{*rest}", http::Method::POST),
         );
         let matcher = MatchEntry::build(&routes, &ProxyPluginExecutor::default_shared()).unwrap();
-        let (_, get_hit) = matcher
+        let (get_params, get_hit) = matcher
             .match_host_uri_method(None, "/api/items", "GET")
             .expect("GET /api/items matches");
         assert_eq!(get_hit.route.inner.id, "get-splat");
-        let (_, post_hit) = matcher
+        assert_eq!(
+            get_params,
+            vec![("path_splat".to_string(), "items".to_string())]
+        );
+        let (post_params, post_hit) = matcher
             .match_host_uri_method(None, "/api/items", "POST")
             .expect("POST /api/items matches");
         assert_eq!(post_hit.route.inner.id, "post-splat");
+        assert_eq!(post_params, vec![("rest".to_string(), "items".to_string())]);
+    }
+
+    #[test]
+    fn differing_named_params_coexist_and_keep_configured_names() {
+        let resolver = crate::proxy::upstream::discovery::build_resolver_for_state().unwrap();
+        let make = |id: &str, uri: &str, method: http::Method| {
+            Arc::new(
+                ProxyRoute::build(
+                    config::Route {
+                        id: id.to_string(),
+                        name: None,
+                        uri: Some(uri.to_string()),
+                        uris: vec![],
+                        methods: vec![method],
+                        host: None,
+                        hosts: vec![],
+                        priority: 0,
+                        plugins: HashMap::new(),
+                        upstream: None,
+                        upstream_id: None,
+                        service_id: None,
+                        timeout: None,
+                        enable_websocket: false,
+                    },
+                    &HashMap::new(),
+                    &HashMap::new(),
+                    &HashMap::new(),
+                    &config::EffectiveDefaults::default(),
+                    &resolver,
+                )
+                .unwrap(),
+            )
+        };
+        let mut routes = HashMap::new();
+        routes.insert(
+            "get-file".to_string(),
+            make("get-file", "/files/{bucket}/{name}", http::Method::GET),
+        );
+        routes.insert(
+            "post-file".to_string(),
+            make("post-file", "/files/{org}/{file}", http::Method::POST),
+        );
+        let matcher = MatchEntry::build(&routes, &ProxyPluginExecutor::default_shared()).unwrap();
+        let (get_params, get_hit) = matcher
+            .match_host_uri_method(None, "/files/acme/readme.txt", "GET")
+            .expect("GET /files/{bucket}/{name} matches");
+        assert_eq!(get_hit.route.inner.id, "get-file");
+        assert_eq!(
+            get_params,
+            vec![
+                ("bucket".to_string(), "acme".to_string()),
+                ("name".to_string(), "readme.txt".to_string()),
+            ]
+        );
+        let (post_params, post_hit) = matcher
+            .match_host_uri_method(None, "/files/acme/readme.txt", "POST")
+            .expect("POST /files/{org}/{file} matches");
+        assert_eq!(post_hit.route.inner.id, "post-file");
+        assert_eq!(
+            post_params,
+            vec![
+                ("org".to_string(), "acme".to_string()),
+                ("file".to_string(), "readme.txt".to_string()),
+            ]
+        );
     }
 
     #[test]

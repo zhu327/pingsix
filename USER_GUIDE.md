@@ -2247,8 +2247,11 @@ plugins:
   pingsix fields above when present; `cache_key` templates support `$host`,
   `$request_uri`, `$uri`, `$args`, `$arg_*`, `$http_*` (`$request_method` is
   rejected — the method is not part of the cache identity and would break the
-  PURGE→GET key alias); an explicit `cache_key` containing `$http_authorization`
-  opts out of `consumer_isolation` (the operator owns the identity scheme).
+  PURGE→GET key alias). An explicit `cache_key` containing `$http_authorization`
+  does not disable `consumer_isolation`: the template renders the live request
+  headers and may run after an auth plugin stripped them, so the credential
+  digest is still added whenever both `cache_authenticated_requests` and
+  `consumer_isolation` are enabled.
   `cache_bypass` skips cache lookup and `no_cache` suppresses storing for a
   request when the **concatenated** rendering of the templates is non-empty
   and not `"0"` (so `["0", "0"]` renders `"00"` and counts as truthy, like APISIX).
